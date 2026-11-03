@@ -325,6 +325,20 @@ void Application::HandleNetworkConnectedEvent() {
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+        // STATE_CHANGED is coalesced and processed after NETWORK_CONNECTED. Stop
+        // provisioning audio here before Activating can hide the Wi-Fi state.
+        if (state == kDeviceStateWifiConfiguring) {
+            // Invalidate already-published and in-flight detections without changing
+            // the user's wake preference. The main loop handles wake after network.
+            wake_word_policy_.fetch_add(2U);
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+            const auto wake_policy = wake_word_policy_.load();
+            audio_service_.SetWakeWordDetectionInhibited(
+                (wake_policy & 1U) == 0 ||
+                    (!IsConversationAvailable() && !wake_word_activation_handler_),
+                wake_policy);
+        }
         // Network is ready, start activation
         SetDeviceState(kDeviceStateActivating);
         if (activation_task_handle_ != nullptr) {
@@ -2054,13 +2068,20 @@ void Application::ApplyConversationPolicy(uint32_t policy) {
     open_conversation_policy_ = 0;
     wake_word_invocation_policy_ = 0;
     audio_service_.ApplyConversationPolicy();
+    const auto state = GetDeviceState();
     const bool wake_only = (policy & 1U) == 0 && wake_word_activation_handler_;
+    if (state == kDeviceStateWifiConfiguring) {
+        // Clear the runtime request before changing inhibition: uninhibiting
+        // immediately replays it and must not restart detection during provisioning.
+        audio_service_.EnableWakeWordDetection(false);
+    }
     audio_service_.SetWakeWordDetectionInhibited(
         (wake_word_policy_.load() & 1U) == 0 || !wake_only, wake_word_policy_.load());
-    if (wake_only) {
+    const auto wake_state = GetDeviceState();
+    if (wake_only && wake_state != kDeviceStateWifiConfiguring &&
+        wake_state != kDeviceStateActivating) {
         audio_service_.EnableWakeWordDetection(true);
     }
-    const auto state = GetDeviceState();
     if ((policy & 1U) == 0 &&
         (state == kDeviceStateSpeaking || state == kDeviceStateListening) &&
         draining_channel_generation_.load() != 0) {
@@ -2210,7 +2231,9 @@ void Application::CompleteConversationClose() {
             ((policy & 1U) == 0 && !wake_word_activation_handler_),
         wake_word_policy_.load());
     if (policy & 1U) {
-        if (GetDeviceState() != kDeviceStateNotifying) {
+        const auto state = GetDeviceState();
+        // Activation completion, not channel retirement, owns its transition to idle.
+        if (state != kDeviceStateNotifying && state != kDeviceStateActivating) {
             SetDeviceState(kDeviceStateIdle);
         }
     }

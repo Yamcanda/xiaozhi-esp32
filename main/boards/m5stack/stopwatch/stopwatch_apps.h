@@ -12,6 +12,7 @@
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <utility>
 
 #include "device_state.h"
 #include "display/display.h"
@@ -19,6 +20,9 @@
 #include "stopwatch_alarm.h"
 #include "stopwatch_app_state.h"
 #include "stopwatch_badge.h"
+#if CONFIG_STOPWATCH_BLE_REMOTE
+#include "stopwatch_ble_remote_ui.h"
+#endif
 #include "stopwatch_settings.h"
 #include "stopwatch_weather.h"
 
@@ -30,8 +34,16 @@ public:
                            StopwatchWeatherService* weather_service = nullptr,
                            StopwatchAlarmService* alarm_service = nullptr);
     void Setup(lv_obj_t* screen);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    void SetHapticCallback(std::function<void()> callback) {
+        ble_remote_.SetHapticCallback(std::move(callback));
+    }
+    void SetHapticCancelCallback(std::function<void()> callback) {
+        ble_remote_.SetHapticCancelCallback(std::move(callback));
+    }
+#endif
     bool HandleButton(int button);
-    void ShowHome();
+    bool ShowHome(bool allow_provisioning = true);
     bool ActivateVoiceByWakeWord();
     bool ActivateVoiceForAlarm();
     bool CanPresentAlarm() const { return CanNavigate(); }
@@ -53,6 +65,9 @@ private:
     StopwatchSettings settings_;
     StopwatchWeather weather_;
     StopwatchAlarm alarm_;
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    StopwatchBleRemoteUi ble_remote_;
+#endif
     StopwatchBadgeStore store_;
     StopwatchBadgeEditor editor_;
     QueueHandle_t work_queue_ = nullptr;
@@ -61,6 +76,7 @@ private:
     std::unique_ptr<LvglImage> badge_image_;
     DeviceState last_voice_state_ = kDeviceStateUnknown;
     bool boot_home_pending_ = true;
+    bool provisioning_conversation_restore_pending_ = false;
     bool editing_ = false;
     lv_obj_t* overlay_ = nullptr;
     lv_obj_t* home_ = nullptr;

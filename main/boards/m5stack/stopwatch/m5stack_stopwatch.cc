@@ -138,6 +138,10 @@ public:
             this, [](bool enabled) { Application::GetInstance().SetConversationEnabled(enabled); },
             [this]() { return configure_wifi_ && configure_wifi_(); }, weather_service_,
             alarm_service_);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        apps_->SetHapticCallback(haptic_);
+        apps_->SetHapticCancelCallback(haptic_cancel_);
+#endif
         apps_->Setup(lv_screen_active());
         SetupAlarmOverlay();
         Application::GetInstance().SetWakeWordActivationHandler(
@@ -149,6 +153,26 @@ public:
     void SetWeatherService(StopwatchWeatherService* service) { weather_service_ = service; }
     void SetAlarmService(StopwatchAlarmService* service) { alarm_service_ = service; }
     void SetAlarmRuntime(StopwatchAlarmRuntime* runtime) { alarm_runtime_ = runtime; }
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    void SetHapticCallback(std::function<void()> callback) {
+        DisplayLockGuard lock(this);
+        if (lock) {
+            haptic_ = std::move(callback);
+            if (apps_ != nullptr) {
+                apps_->SetHapticCallback(haptic_);
+            }
+        }
+    }
+    void SetHapticCancelCallback(std::function<void()> callback) {
+        DisplayLockGuard lock(this);
+        if (lock) {
+            haptic_cancel_ = std::move(callback);
+            if (apps_ != nullptr) {
+                apps_->SetHapticCancelCallback(haptic_cancel_);
+            }
+        }
+    }
+#endif
 
     bool CanPresentAlarm() {
         DisplayLockGuard lock(this);
@@ -240,23 +264,22 @@ public:
         // that send ahead of Home, whose conversation policy may close WebSocket.
         Application::GetInstance().Schedule([this, index, generation]() {
             Application::GetInstance().Schedule([this, index, generation]() {
+                StopwatchApps::NavigationResult result;
                 {
+                    // Keep generation validation and acceptance atomic with touch navigation.
                     DisplayLockGuard lock(this);
                     if (!lock || apps_ == nullptr || apps_->navigation_generation() != generation) {
                         return;
                     }
+                    result = apps_->NavigateToApp(index);
                 }
-                // Cancellation hides the alert through a separately locked hook.
-                if (alarm_runtime_ != nullptr) {
-                    alarm_runtime_->CancelForUser();
-                }
-                DisplayLockGuard lock(this);
-                if (!lock || apps_ == nullptr || apps_->navigation_generation() != generation) {
-                    return;
-                }
-                const auto result = apps_->NavigateToApp(index);
-                if (result == StopwatchApps::NavigationResult::Busy ||
-                    result == StopwatchApps::NavigationResult::Unavailable) {
+                if (result == StopwatchApps::NavigationResult::Accepted) {
+                    // Cancellation hides the alert through a separately locked hook.
+                    if (alarm_runtime_ != nullptr) {
+                        alarm_runtime_->CancelForUser();
+                    }
+                } else if (result == StopwatchApps::NavigationResult::Busy ||
+                           result == StopwatchApps::NavigationResult::Unavailable) {
                     ESP_LOGW(TAG, "App navigation not started: %d", static_cast<int>(result));
                 }
             });
@@ -359,6 +382,10 @@ public:
 private:
 #if CONFIG_STOPWATCH_LOCAL_APPS
     std::unique_ptr<StopwatchApps> apps_;
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    std::function<void()> haptic_;
+    std::function<void()> haptic_cancel_;
+#endif
     StopwatchWeatherService* weather_service_ = nullptr;
     StopwatchAlarmService* alarm_service_ = nullptr;
     StopwatchAlarmRuntime* alarm_runtime_ = nullptr;
@@ -502,6 +529,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     M5PM1 pmic_;
     M5IOE1 ioe_;
+    bool motor_configured_ = false;
     Button button1_;
     Button button2_;
 #if CONFIG_STOPWATCH_LOCAL_APPS
@@ -564,9 +592,15 @@ private:
         ioe_.setDriveMode(IOE_PIN_PA_EN, M5IOE1_DRIVE_PUSHPULL);
         ioe_.digitalWrite(IOE_PIN_PA_EN, HIGH);
 
-        ioe_.pinMode(IOE_PIN_MOTOR, OUTPUT);
-        ioe_.setDriveMode(IOE_PIN_MOTOR, M5IOE1_DRIVE_PUSHPULL);
-        ioe_.digitalWrite(IOE_PIN_MOTOR, LOW);
+        m5ioe1_err_t motor_mode_error = M5IOE1_FAIL;
+        ioe_.pinModeWithRes(IOE_PIN_MOTOR, OUTPUT, &motor_mode_error);
+        const auto motor_drive_error = ioe_.setDriveMode(IOE_PIN_MOTOR, M5IOE1_DRIVE_PUSHPULL);
+        motor_configured_ = motor_mode_error == M5IOE1_OK && motor_drive_error == M5IOE1_OK;
+        m5ioe1_err_t motor_low_error = M5IOE1_FAIL;
+        ioe_.digitalWriteWithRes(IOE_PIN_MOTOR, LOW, &motor_low_error);
+        if (!motor_configured_ || motor_low_error != M5IOE1_OK) {
+            ESP_LOGE(TAG, "Motor initialization failed; output may be unknown");
+        }
 
         vTaskDelay(pdMS_TO_TICKS(100));
     }
@@ -635,7 +669,21 @@ private:
         alarm_service_.Initialize();
         alarm_player_ = std::make_unique<StopwatchAlarmPlayer>(
             Application::GetInstance().GetAudioService(),
-            [this](bool on) { ioe_.digitalWrite(IOE_PIN_MOTOR, on ? HIGH : LOW); });
+            [this](bool on) {
+                if (on && !motor_configured_) {
+                    return false;
+                }
+                m5ioe1_err_t error = M5IOE1_FAIL;
+                ioe_.digitalWriteWithRes(IOE_PIN_MOTOR, on ? HIGH : LOW, &error);
+                return motor_configured_ && error == M5IOE1_OK;
+            });
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        if (!alarm_player_->Start()) {
+            ESP_LOGW(TAG, "Cannot start haptic worker");
+        }
+        display_->SetHapticCallback([this]() { alarm_player_->RequestHaptic(); });
+        display_->SetHapticCancelCallback([this]() { alarm_player_->CancelHaptic(); });
+#endif
         StopwatchAlarmRuntime::Hooks hooks;
         hooks.ready = [this]() { return display_->CanPresentAlarm(); };
         hooks.present = [this](const auto& alarms, const char* status) {
@@ -692,21 +740,39 @@ private:
         RegisterStopwatchAlarmTools(alarm_service_);
         McpServer::GetInstance().AddTool(
             "self.app.open",
-            "Open a StopWatch local app: alarm, badge, settings or weather. Leaves XiaoZhi voice "
-            "via Home, "
+            "Open a StopWatch local app: alarm, badge, settings or weather. "
+#if CONFIG_STOPWATCH_BLE_REMOTE
+            "Use the canonical app parameter remote for BLE Remote (蓝牙遥控/蓝牙遥控器). "
+#endif
+            "Leaves XiaoZhi voice via Home, "
             "visibly selects the target tile, then enters it. If already in that app, do nothing. "
             "This tool cannot activate voice or start a microphone session. A scheduled request "
             "may be cancelled by Home, a wake word, or system setup/errors.",
+#if CONFIG_STOPWATCH_BLE_REMOTE
+            // The longest accepted name, 蓝牙遥控器, occupies 15 UTF-8 bytes.
+            PropertyList({Property("app", kPropertyTypeString).SetMaxLength(15)}),
+#else
             PropertyList({Property("app", kPropertyTypeString).SetMaxLength(8)}),
+#endif
             [this](const PropertyList& properties) -> ToolResult {
                 const auto& name = properties["app"].value<std::string>();
-                const int index = name == "badge"      ? 1
-                                  : name == "settings" ? 2
-                                  : name == "weather"  ? 3
-                                  : name == "alarm"    ? 4
-                                                       : -1;
+                const int index =
+                    name == "badge"      ? 1
+                    : name == "settings" ? 2
+                    : name == "weather"  ? 3
+                    : name == "alarm"    ? 4
+#if CONFIG_STOPWATCH_BLE_REMOTE
+                    : (name == "remote" || name == "BLE Remote" || name == "ble_remote" ||
+                       name == "蓝牙遥控" || name == "蓝牙遥控器")
+                        ? 5
+#endif
+                        : -1;
                 if (index < 0) {
+#if CONFIG_STOPWATCH_BLE_REMOTE
+                    return std::unexpected("app must be alarm, badge, settings, weather or remote");
+#else
                     return std::unexpected("app must be alarm, badge, settings or weather");
+#endif
                 }
                 if (!display_->ScheduleAppNavigation(index)) {
                     return std::unexpected("App UI unavailable");

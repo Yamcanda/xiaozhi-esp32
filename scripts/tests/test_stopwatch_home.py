@@ -41,6 +41,15 @@ PLATFORM = r'''
 #include <string>
 #include <vector>
 
+class Application {
+public:
+    static Application& GetInstance() {
+        static Application instance;
+        return instance;
+    }
+    DeviceState GetDeviceState() const { return kDeviceStateIdle; }
+};
+
 constexpr unsigned LV_OBJ_FLAG_SCROLLABLE = 1, LV_OBJ_FLAG_CLICKABLE = 2,
                    LV_OBJ_FLAG_GESTURE_BUBBLE = 4, LV_OBJ_FLAG_HIDDEN = 8,
                    LV_OBJ_FLAG_OVERFLOW_VISIBLE = 16;
@@ -242,6 +251,7 @@ struct StopwatchSettings {
         if (root_) lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN);
     }
     void RefreshTheme() { ++theme_refreshes; }
+    void ObserveVoiceState(DeviceState) {}
     void HandleButton(int) {}
 };
 struct StopwatchWeather {
@@ -263,6 +273,7 @@ struct StopwatchWeather {
     void HandleButton(int) {}
 };
 struct StopwatchAlarm : StopwatchWeather {};
+struct StopwatchBleRemoteUi : StopwatchWeather {};
 uint32_t lv_tick_get() { return 0; }
 uint32_t lv_tick_elaps(uint32_t since) { return lv_tick_get() - since; }
 struct lv_timer_t { void* user_data; };
@@ -308,22 +319,26 @@ std::tm* test_localtime_r(const std::time_t* value, std::tm* output) {
 
 CHECKS = r'''
 // Expectations stay independent of production order and semantic-indexed metadata.
+#if CONFIG_STOPWATCH_BLE_REMOTE
+constexpr int kExpectedHomeOrder[] = {0, 4, 1, 3, 5, 2};
+#else
 constexpr int kExpectedHomeOrder[] = {0, 4, 1, 3, 2};
-constexpr const char* kExpectedNames[] = {"XiaoZhi", "Badge", "Settings", "Weather", "Alarms"};
+#endif
+constexpr const char* kExpectedNames[] = {"XiaoZhi", "Badge", "Settings", "Weather", "Alarms", "BLE Remote"};
 constexpr StopwatchAppState::Page kExpectedPages[] = {
     StopwatchAppState::Page::Voice, StopwatchAppState::Page::Badge,
     StopwatchAppState::Page::Settings, StopwatchAppState::Page::Weather,
-    StopwatchAppState::Page::Alarm,
+    StopwatchAppState::Page::Alarm, StopwatchAppState::Page::BleRemote,
 };
 int HomePosition(int app) {
-    for (int position = 0; position < 5; ++position) {
+    for (int position = 0; position < StopwatchAppState::kAppCount; ++position) {
         if (kExpectedHomeOrder[position] == app) return position;
     }
     assert(false);
     return -1;
 }
 int AdjacentApp(int app, int direction) {
-    return kExpectedHomeOrder[(HomePosition(app) + (direction < 0 ? 4 : 1)) % 5];
+    return kExpectedHomeOrder[(HomePosition(app) + (direction < 0 ? StopwatchAppState::kAppCount - 1 : 1)) % StopwatchAppState::kAppCount];
 }
 bool Hidden(const lv_obj_t* object) { return object->flags & LV_OBJ_FLAG_HIDDEN; }
 std::string ClockText(const StopwatchApps& apps) {
@@ -369,29 +384,29 @@ lv_obj_t* Swipe(lv_obj_t* hit, int direction) {
 }
 void AssertDots(const StopwatchApps& apps) {
     const int selected = apps.state_.selection();
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < StopwatchAppState::kAppCount; ++index) {
         const auto* dot = apps.home_dots_[index];
         assert(dot->width == (index == selected ? 14 : 8));
         assert(dot->height == dot->width);
         assert(dot->bg_opa == (index == selected ? 255 : 128));
-        assert(dot->x + dot->width / 2 == 201 + 16 * HomePosition(index));
+        assert(dot->x + dot->width / 2 == 233 - 8 * (StopwatchAppState::kAppCount - 1) + 16 * HomePosition(index));
         assert(dot->y + dot->height / 2 == 433);
     }
 }
 void AssertIcon(const StopwatchApps& apps, int index) {
     const auto* icon = apps.home_icons_[index];
-    assert(icon->children.size() == (index == 1 || index == 2 || index == 4 ? 1 : 9));
+    assert(icon->children.size() == (index == 1 || index == 2 || index == 4 ? 1 : index == 5 ? 6 : 9));
     if (index == 1 || index == 2 || index == 4) {
         assert(icon->children.front()->kind == "image");
         assert(icon->children.front()->image_source == (index == 1 ? &icon_badge : index == 2 ? &icon_setup : &icon_clock));
     } else {
         const auto* first = icon->children.front();
         assert(first->kind == "object" && first->image_source == nullptr);
-        assert(first->x == (index == 0 ? 96 : 43));
-        assert(first->y == (index == 0 ? 18 : 32));
-        assert(first->width == (index == 0 ? 8 : 78));
-        assert(first->height == (index == 0 ? 30 : 78));
-        assert(first->bg_color == (index == 0 ? 0x9CE9D2 : 0xE7EFAF));
+        assert(first->x == (index == 0 ? 96 : index == 5 ? 48 : 43));
+        assert(first->y == (index == 0 || index == 5 ? 18 : 32));
+        assert(first->width == (index == 0 ? 8 : index == 5 ? 104 : 78));
+        assert(first->height == (index == 0 ? 30 : index == 5 ? 164 : 78));
+        assert(first->bg_color == (index == 0 ? 0x9CE9D2 : index == 5 ? 0x4AD78C : 0xE7EFAF));
     }
 }
 void AssertSnapped(const StopwatchApps& apps) {
@@ -399,7 +414,7 @@ void AssertSnapped(const StopwatchApps& apps) {
     assert(!apps.home_animating_ && !Hidden(apps.home_icons_[selected]));
     assert(apps.home_icons_[selected]->x == 133 && apps.home_icons_[selected]->y == 118);
     assert(apps.home_name_->text == kExpectedNames[selected] && Opacity(apps.home_name_) == 255);
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < StopwatchAppState::kAppCount; ++index) {
         assert(Hidden(apps.home_icons_[index]) == (index != selected));
         AssertIcon(apps, index);
     }
@@ -411,6 +426,7 @@ void AssertOpened(const StopwatchApps& apps, int selected) {
     assert(Hidden(apps.settings_.root()) == (selected != 2));
     assert(Hidden(apps.weather_.root()) == (selected != 3));
     assert(Hidden(apps.alarm_.root()) == (selected != 4));
+    if (CONFIG_STOPWATCH_BLE_REMOTE) assert(Hidden(apps.ble_remote_.root()) == (selected != 5));
     if (selected == 1) assert(!Hidden(apps.badge_) && Hidden(apps.editor_panel_));
     assert(apps.wake_requests.back() == (selected == 0));
     assert(apps.home_name_->text == kExpectedNames[selected]);
@@ -437,17 +453,22 @@ int main(int argc, char** argv) {
     assert(apps.settings_.root()->parent == apps.overlay_);
     assert(apps.weather_.root()->parent == apps.overlay_);
     assert(apps.alarm_.root()->parent == apps.overlay_);
+    if (CONFIG_STOPWATCH_BLE_REMOTE) assert(apps.ble_remote_.root()->parent == apps.overlay_ && Hidden(apps.ble_remote_.root()));
+    else assert(apps.ble_remote_.root() == nullptr);
     assert(Hidden(apps.settings_.root()) && Hidden(apps.weather_.root()) && Hidden(apps.alarm_.root()));
     const auto setup_object_count = objects.size();
     const auto setup_work = apps.work;
     apps.Setup(screen);  // Setup is idempotent; it cannot recreate either app tree.
     assert(objects.size() == setup_object_count && apps.work == setup_work);
     assert(apps.settings_.setups == 1 && apps.weather_.setups == 1 && apps.alarm_.setups == 1);
+    // The extracted harness does not include ObserveVoiceState; model its normal
+    // idle boot transition before exercising home navigation.
+    apps.boot_home_pending_ = false;
     apps.ShowHome();
     apps.work.clear();
     const auto object_count = objects.size();
     if (test == "layout") {
-        static_assert(StopwatchAppState::kAppCount == 5);
+        static_assert(StopwatchAppState::kAppCount == (CONFIG_STOPWATCH_BLE_REMOTE ? 6 : 5));
         static_assert(sizeof(apps.home_icons_) / sizeof(apps.home_icons_[0]) ==
                       StopwatchAppState::kAppCount);
         static_assert(sizeof(apps.home_dots_) / sizeof(apps.home_dots_[0]) ==
@@ -457,6 +478,7 @@ int main(int argc, char** argv) {
         assert(std::string(kNames[2]) == "Settings");
         assert(std::string(kNames[3]) == "Weather");
         assert(std::string(kNames[4]) == "Alarms");
+        if (CONFIG_STOPWATCH_BLE_REMOTE) assert(std::string(kNames[5]) == "BLE Remote");
         assert(apps.home_->parent == apps.overlay_);
         assert(apps.home_->width == 466 && apps.home_->height == 466);
         assert(apps.home_->bg_color == 0 && apps.home_->bg_opa == 255);
@@ -501,7 +523,7 @@ int main(int argc, char** argv) {
                 assert(!(image->flags & (LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE)));
                 assert(image->flags & LV_OBJ_FLAG_GESTURE_BUBBLE);
             } else {
-                assert(index == 3 && icon->children.size() > 1);
+                assert((index == 3 || index == 5) && icon->children.size() > 1);
                 for (const auto* shape : icon->children) {
                     assert(shape->kind == "object" && shape->image_source == nullptr);
                     assert(shape->bg_opa == LV_OPA_COVER);
@@ -513,7 +535,7 @@ int main(int argc, char** argv) {
             }
             const auto* dot = apps.home_dots_[index];
             assert(dot->parent == apps.home_);
-            assert(dot->x + dot->width / 2 == 201 + 16 * HomePosition(index));
+            assert(dot->x + dot->width / 2 == 233 - 8 * (StopwatchAppState::kAppCount - 1) + 16 * HomePosition(index));
             assert(dot->y + dot->height / 2 == 433);
             assert(dot->bg_color == 0xffffff && dot->radius == LV_RADIUS_CIRCLE);
         }
@@ -673,6 +695,13 @@ int main(int argc, char** argv) {
         assert(apps.state_.page() == Page::Weather && !Hidden(apps.weather_.root()));
         assert(apps.weather_.opens == 1 && apps.weather_.active && !apps.wake_requests.back());
         apps.ShowHome();
+        if (CONFIG_STOPWATCH_BLE_REMOTE) {
+            apps.Step(1);
+            AdvanceAnimation(466);
+            apps.OpenSelected();
+            assert(apps.state_.page() == Page::BleRemote && !Hidden(apps.ble_remote_.root()));
+            apps.ShowHome();
+        }
         apps.Step(1);
         assert(apps.home_animating_ && apps.state_.selection() == 2);
         for (int index = 0; index < 1000; ++index) {
@@ -704,7 +733,7 @@ int main(int argc, char** argv) {
         assert(apps.state_.selection() == 0);
         AssertSnapped(apps);
     } else if (test == "leave_home") {
-        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm};
+        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm, Page::BleRemote};
         for (int selected = 0; selected < StopwatchAppState::kAppCount; ++selected) {
             apps.state_.Open(selected);
             apps.ShowHome();
@@ -724,7 +753,7 @@ int main(int argc, char** argv) {
     } else if (test == "settings_page") {
         auto* root = apps.settings_.root();
         assert(root->parent == apps.overlay_ && Hidden(root));
-        apps.Step(-1);  // Settings is last visually but keeps semantic app ID 2.
+        apps.Step(-1);  // Settings keeps semantic app ID 2.
         AdvanceAnimation(466);
         AssertSnapped(apps);
         assert(apps.state_.selection() == 2);
@@ -767,9 +796,10 @@ int main(int argc, char** argv) {
     } else if (test == "weather_page") {
         auto* root = apps.weather_.root();
         assert(root->parent == apps.overlay_ && Hidden(root));
-        apps.Step(-1);  // Weather precedes Settings visually but keeps app ID 3.
+        apps.Step(-1);  // Wrap to Settings.
         AdvanceAnimation(466);
-        apps.Step(-1);
+        if (CONFIG_STOPWATCH_BLE_REMOTE) { apps.Step(-1); AdvanceAnimation(466); }
+        apps.Step(-1);  // Weather retains app ID 3.
         AdvanceAnimation(466);
         AssertSnapped(apps);
         assert(apps.state_.selection() == 3);
@@ -877,7 +907,11 @@ int main(int argc, char** argv) {
             if (child->width == 52 && child->height == 160 && child->x == 7) previous = child;
         }
         assert(previous && !previous->children.empty());
+        #if CONFIG_STOPWATCH_BLE_REMOTE
+        const int orders[2][6] = {{2, 5, 3, 1, 4, 0}, {4, 1, 3, 5, 2, 0}};
+#else
         const int orders[2][5] = {{2, 3, 1, 4, 0}, {4, 1, 3, 2, 0}};
+#endif
         for (int direction : {-1, 1}) {
             for (int hit_kind = 0; hit_kind < 4; ++hit_kind) {
                 for (int expected : orders[direction < 0 ? 0 : 1]) {
@@ -907,7 +941,11 @@ int main(int argc, char** argv) {
             }
         }
         assert(previous && next);
+        #if CONFIG_STOPWATCH_BLE_REMOTE
+        const int orders[2][6] = {{2, 5, 3, 1, 4, 0}, {4, 1, 3, 5, 2, 0}};
+#else
         const int orders[2][5] = {{2, 3, 1, 4, 0}, {4, 1, 3, 2, 0}};
+#endif
         for (int direction : {-1, 1}) {
             for (int expected : orders[direction < 0 ? 0 : 1]) {
                 const auto wake_requests = apps.wake_requests;
@@ -953,8 +991,8 @@ class StopwatchHomeTests(unittest.TestCase):
         apps = (BOARD / "stopwatch_apps.cc").read_text(encoding="utf-8")
         header = (BOARD / "stopwatch_apps.h").read_text(encoding="utf-8")
         source = PLATFORM
-        source += next(line for line in apps.splitlines()
-                       if line.startswith("constexpr const char* kNames[]")) + "\n"
+        start = apps.index("constexpr const char* kNames[]")
+        source += apps[start:apps.index("};", start) + 2] + "\n"
         source += r'''
 class StopwatchApps {
 public:
@@ -963,6 +1001,7 @@ public:
     StopwatchSettings settings_;
     StopwatchWeather weather_;
     StopwatchAlarm alarm_;
+    StopwatchBleRemoteUi ble_remote_;
     Display display;
     Display* display_ = &display;
     lv_obj_t* overlay_ = nullptr;
@@ -1000,7 +1039,7 @@ public:
     void Step(int direction);
     void OpenSelected();
     bool HandleButton(int button);
-    void ShowHome();
+    bool ShowHome(bool allow_provisioning = true);
     bool CanNavigate() const;
     void AdvanceNavigation();
     static void DrawHomeIcon(lv_obj_t* parent, int index);
@@ -1013,7 +1052,8 @@ public:
                      int x, int y, lv_event_cb_t callback);
 '''
         for token in ("lv_obj_t* home_icons_[", "lv_obj_t* home_dots_[",
-                      "bool boot_home_pending_", "bool editing_", "time_t home_clock_minute_",
+                      "bool boot_home_pending_", "bool provisioning_conversation_restore_pending_",
+                      "bool editing_", "time_t home_clock_minute_",
                       "int home_from_", "int home_direction_", "bool home_animating_",
                       "DeviceState last_voice_state_", "int navigation_target_",
                       "uint32_t navigation_tick_", "uint32_t navigation_generation_"):
@@ -1036,34 +1076,43 @@ public:
             "void StopwatchApps::Step(int direction)",
             "void StopwatchApps::OpenSelected()",
             "bool StopwatchApps::HandleButton(int button)",
-            "void StopwatchApps::ShowHome()",
+            "bool StopwatchApps::ShowHome(",
             "void StopwatchApps::SetWakeWordEnabled(bool enabled)",
             "bool StopwatchApps::CanNavigate() const",
             "void StopwatchApps::AdvanceNavigation()",
             "void StopwatchApps::Tick(lv_timer_t* timer)",
             "void StopwatchApps::Gesture(lv_event_t* event)",
         ):
-            source += function(apps, signature)
+            if signature == "void StopwatchApps::DrawHomeIcon(lv_obj_t* parent, int index)":
+                # Conditional else-if branches have different textual brace counts.
+                source += apps[apps.index(signature):apps.index("void StopwatchApps::SetupHome()")]
+            else:
+                source += function(apps, signature)
         source += "#undef time\n#undef localtime_r\n"
         source += CHECKS
-        binary = pathlib.Path(cls.tmp.name) / "stopwatch-home-test.exe"
-        subprocess.run(
-            [COMPILER, "-std=c++17", "-Wall", "-Wextra", "-I", str(BOARD),
-             "-I", str(ROOT / "main"), "-x", "c++", "-", "-o", str(binary)],
-            input=source, text=True, check=True, timeout=60,
-        )
-        cls.binary = str(binary)
+        cls.binaries = {}
+        for ble in (0, 1):
+            binary = pathlib.Path(cls.tmp.name) / f"stopwatch-home-test-{ble}.exe"
+            subprocess.run(
+                [COMPILER, "-std=c++17", "-Wall", "-Wextra", "-I", str(BOARD),
+                 "-I", str(ROOT / "main"), f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}",
+                 "-x", "c++", "-", "-o", str(binary)],
+                input=source, text=True, check=True, timeout=60,
+            )
+            cls.binaries[ble] = str(binary)
 
     def run_case(self, name):
-        subprocess.run([self.binary, name], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, name], check=True, timeout=10)
 
-    def test_factory_black_launcher_geometry_native_icons_clock_and_five_centered_dots(self):
+    def test_factory_black_launcher_geometry_native_icons_clock_and_six_centered_dots(self):
         self.run_case("layout")
 
     def test_all_app_names_icons_open_targets_and_dots_survive_home_reopen_and_theme_refresh(self):
         self.run_case("theme")
 
-    def test_all_ten_directed_slides_show_only_outgoing_and_incoming_icons_then_snap(self):
+    def test_all_twelve_directed_slides_show_only_outgoing_and_incoming_icons_then_snap(self):
         self.run_case("animation")
 
     def test_repeated_steps_and_open_are_ignored_during_one_bounded_animation(self):

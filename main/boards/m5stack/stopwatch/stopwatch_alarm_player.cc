@@ -2,6 +2,7 @@
 
 #if CONFIG_STOPWATCH_LOCAL_APPS
 
+#include <esp_log.h>
 #include <esp_timer.h>
 
 #include <array>
@@ -13,8 +14,15 @@
 #include "freertos/task.h"
 
 namespace {
+constexpr const char* kTag = "StopwatchAlarmPlayer";
 constexpr uint32_t kTickMs = 20;
 constexpr uint32_t kMotorMs = 70;
+constexpr uint32_t kHapticMs = 40;
+constexpr uint32_t kLowRetryMs = 1000;
+constexpr uint32_t kStateMask = 3;
+constexpr uint32_t kIdle = 0;
+constexpr uint32_t kRinging = 1;
+constexpr uint32_t kHaptic = 2;
 constexpr uint32_t kShortGapMs = 180;
 constexpr uint32_t kLongGapMs = 720;
 constexpr int kSampleRate = 24000;
@@ -53,7 +61,7 @@ TickType_t TickDelay() {
 uint64_t NowMs() { return static_cast<uint64_t>(esp_timer_get_time()) / 1000; }
 }  // namespace
 
-StopwatchAlarmPlayer::StopwatchAlarmPlayer(AudioService& audio, std::function<void(bool)> motor)
+StopwatchAlarmPlayer::StopwatchAlarmPlayer(AudioService& audio, std::function<bool(bool)> motor)
     : audio_(audio), motor_(std::move(motor)) {}
 
 StopwatchAlarmPlayer::~StopwatchAlarmPlayer() {
@@ -83,9 +91,41 @@ bool StopwatchAlarmPlayer::Start() {
 
 void StopwatchAlarmPlayer::SetRinging(bool ringing) {
     auto request = request_.load(std::memory_order_acquire);
-    while (((request & 1U) != 0) != ringing) {
-        const uint32_t next = ((request + 2U) & ~1U) | (ringing ? 1U : 0U);
+    for (;;) {
+        const auto state = request & kStateMask;
+        if (ringing ? state == kRinging : state == kIdle) {
+            return;
+        }
+        const uint32_t next = ((request + 4U) & ~kStateMask) | (ringing ? kRinging : kIdle);
         if (request_.compare_exchange_weak(request, next, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+void StopwatchAlarmPlayer::RequestHaptic() {
+    if (!started_.load(std::memory_order_acquire) || shutdown_.load(std::memory_order_acquire) ||
+        motor_fault_.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto request = request_.load(std::memory_order_acquire);
+    // Only an acknowledged idle state may be claimed. This both suppresses
+    // clicks during alarm stop and makes accepted haptics visible to IsStopped.
+    if ((request & kStateMask) != kIdle ||
+        stopped_request_.load(std::memory_order_acquire) != request) {
+        return;
+    }
+    const uint32_t next = ((request + 4U) & ~kStateMask) | kHaptic;
+    request_.compare_exchange_strong(request, next, std::memory_order_acq_rel,
+                                     std::memory_order_acquire);
+}
+
+void StopwatchAlarmPlayer::CancelHaptic() {
+    auto request = request_.load(std::memory_order_acquire);
+    while ((request & kStateMask) == kHaptic) {
+        const uint32_t idle = (request + 4U) & ~kStateMask;
+        if (request_.compare_exchange_weak(request, idle, std::memory_order_acq_rel,
                                            std::memory_order_acquire)) {
             return;
         }
@@ -94,8 +134,9 @@ void StopwatchAlarmPlayer::SetRinging(bool ringing) {
 
 bool StopwatchAlarmPlayer::IsStopped() const {
     const auto request = request_.load(std::memory_order_acquire);
-    return (request & 1U) == 0 && (!started_.load(std::memory_order_acquire) ||
-                                   stopped_request_.load(std::memory_order_acquire) == request);
+    const bool acknowledged = !started_.load(std::memory_order_acquire) ||
+                              stopped_request_.load(std::memory_order_acquire) == request;
+    return (request & kStateMask) == kIdle && acknowledged;
 }
 
 bool StopwatchAlarmPlayer::IsCurrent(uint32_t request) const {
@@ -139,47 +180,100 @@ void StopwatchAlarmPlayer::WorkerEntry(void* argument) {
 void StopwatchAlarmPlayer::WorkerLoop() {
     bool active = false;
     bool motor_on = false;
+    bool motor_unknown = false;
     uint32_t active_request = 0;
+    uint32_t haptic_request = 0;
     unsigned pulse = 0;
     uint64_t next_pulse = 0;
     uint64_t motor_off_at = 0;
-    if (motor_) {
-        motor_(false);
-    }
+    uint64_t next_low_retry = 0;
+
+    // A failed transaction may have taken effect despite a failed readback.
+    // Only a verified LOW clears the interlock. This is not physical feedback.
+    auto write_motor = [&](bool on) {
+        if (!motor_) {
+            return true;
+        }
+        if (motor_(on)) {
+            if (!on && motor_unknown) {
+                ESP_LOGI(kTag, "Motor LOW register verified after failure");
+                motor_unknown = false;
+                motor_fault_.store(false, std::memory_order_release);
+            }
+            return true;
+        }
+        if (!motor_unknown) {
+            ESP_LOGE(kTag, "Motor %s failed; output unknown, inhibiting HIGH", on ? "HIGH" : "LOW");
+        }
+        motor_unknown = true;
+        motor_fault_.store(true, std::memory_order_release);
+        // Try LOW promptly after a failed HIGH; repeated failures are limited.
+        next_low_retry = NowMs() + (on ? 0 : kLowRetryMs);
+        return false;
+    };
+    auto stop_motor = [&]() {
+        if (motor_on) {
+            write_motor(false);
+            motor_on = false;
+        }
+    };
+    write_motor(false);
     while (!shutdown_.load(std::memory_order_acquire)) {
         const auto request = request_.load(std::memory_order_acquire);
         const auto now = NowMs();
-        if ((request & 1U) == 0) {
-            if (motor_on && motor_) {
-                motor_(false);
-            }
-            motor_on = false;
+        const auto state = request & kStateMask;
+        // Rate-limit retries even while idle/ringing, without suppressing audio.
+        // No HIGH can be issued until a later retry has verified LOW.
+        if (motor_unknown && now >= next_low_retry) {
+            write_motor(false);
+        }
+        if (state == kIdle) {
+            stop_motor();
             active = false;
-            // Release only after the last submission and motor-off callback
-            // have returned. Idle ticks perform no further motor/audio I/O.
+            haptic_request = 0;
+            // Release audio after the first LOW attempt even on persistent I2C
+            // failure. Retries may continue; physical motor state is unknown.
             stopped_request_.store(request, std::memory_order_release);
-        } else {
-            if (!active || active_request != request) {
-                if (motor_on && motor_) {
-                    motor_(false);
+        } else if (state == kHaptic) {
+            active = false;
+            if (haptic_request != request) {
+                haptic_request = request;
+                if (IsCurrent(request) && !motor_unknown) {
+                    motor_on = write_motor(true);
+                    motor_off_at = now + kHapticMs;
                 }
-                motor_on = false;
+            } else if ((motor_unknown || now >= motor_off_at) && IsCurrent(request)) {
+                stop_motor();
+                auto expected = request;
+                const auto idle = (request + 4U) & ~kStateMask;
+                if (request_.compare_exchange_strong(expected, idle, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+                    stopped_request_.store(idle, std::memory_order_release);
+                }
+                haptic_request = 0;
+            }
+        } else {
+            // A haptic preempted by an alarm transfers its motor-on state to
+            // the alarm, so its expiry can never switch off an alarm pulse.
+            haptic_request = 0;
+            if (!active || active_request != request) {
+                if (active) {
+                    stop_motor();
+                } else if (motor_on) {
+                    motor_off_at = now + kMotorMs;
+                }
                 active = true;
                 active_request = request;
                 pulse = 0;
                 next_pulse = now;
             }
             if (motor_on && now >= motor_off_at) {
-                if (motor_) {
-                    motor_(false);
-                }
-                motor_on = false;
+                stop_motor();
             }
             if (now >= next_pulse && IsCurrent(request)) {
-                if (motor_) {
-                    motor_(true);
+                if (!motor_on && !motor_unknown) {
+                    motor_on = write_motor(true);
                 }
-                motor_on = true;
                 motor_off_at = now + kMotorMs;
                 next_pulse = motor_off_at + (pulse < 3 ? kShortGapMs : kLongGapMs);
                 pulse = (pulse + 1) % 4;
@@ -190,8 +284,9 @@ void StopwatchAlarmPlayer::WorkerLoop() {
         // No catch-up bursts after a delayed tick and no work on audio tasks.
         vTaskDelay(TickDelay());
     }
-    if (motor_on && motor_) {
-        motor_(false);
+    // One final best-effort LOW. The underlying I2C call can block indefinitely.
+    if (motor_on || motor_unknown) {
+        write_motor(false);
     }
     stopped_request_.store(request_.load(std::memory_order_acquire), std::memory_order_release);
 }

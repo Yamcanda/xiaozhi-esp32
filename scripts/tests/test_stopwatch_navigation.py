@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from test_stopwatch_alarm_runtime import HARNESS as ALARM_HARNESS
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BOARD = ROOT / "main/boards/m5stack/stopwatch"
@@ -112,6 +114,22 @@ void AnimationFrame(int32_t progress) {
 struct lv_timer_t { void* user_data; };
 void* lv_timer_get_user_data(lv_timer_t* timer) { return timer->user_data; }
 
+DeviceState actual_device_state = kDeviceStateIdle;
+int reads_before_block = -1;
+DeviceState block_on_read = kDeviceStateWifiConfiguring;
+struct UiDeviceState {
+    static UiDeviceState& GetInstance() { static UiDeviceState app; return app; }
+    DeviceState GetDeviceState() const {
+        if (reads_before_block == 0) {
+            actual_device_state = block_on_read;
+            reads_before_block = -1;
+        } else if (reads_before_block > 0) {
+            --reads_before_block;
+        }
+        return actual_device_state;
+    }
+};
+#define Application UiDeviceState
 struct StopwatchSettings {
     lv_obj_t object;
     int opens = 0, closes = 0, menu_depth = 0;
@@ -134,6 +152,11 @@ struct StopwatchWeather {
     void HandleButton(int button) { buttons.push_back(button); }
 };
 struct StopwatchAlarm : StopwatchWeather {};
+namespace StopwatchBleRemote {
+int stops = 0;
+void Stop() { ++stops; }
+}
+struct StopwatchBleRemoteUi : StopwatchWeather {};
 class StopwatchApps {
 public:
     enum class Work { Initialize, Load, Previous, Next, StartEditor, StopEditor };
@@ -141,8 +164,9 @@ public:
     StopwatchSettings settings_;
     StopwatchWeather weather_;
     StopwatchAlarm alarm_;
+    StopwatchBleRemoteUi ble_remote_;
     std::atomic<bool> editor_requested_{false}, badge_changed_{false};
-    lv_obj_t overlay, home, badge, editor_panel, editor_url, home_name, icons[5], dots[5];
+    lv_obj_t overlay, home, badge, editor_panel, editor_url, home_name, icons[6], dots[6];
     lv_obj_t* overlay_ = &overlay;
     lv_obj_t* home_ = &home;
     lv_obj_t* badge_ = &badge;
@@ -155,6 +179,7 @@ public:
         wake_requests.push_back(enabled);
     };
     bool queue_accepts = true;
+    bool provisioning_conversation_restore_pending_ = false;
     int clock_updates = 0;
     bool QueueWork(Work value) {
         if (!queue_accepts) return false;
@@ -162,12 +187,12 @@ public:
     }
     void UpdateHomeClock() { ++clock_updates; }
     StopwatchApps() {
-        for (int index = 0; index < 5; ++index) {
+        for (int index = 0; index < StopwatchAppState::kAppCount; ++index) {
             home_icons_[index] = &icons[index];
             home_dots_[index] = &dots[index];
         }
     }
-    void ShowHome();
+    bool ShowHome(bool allow_provisioning = true);
     void SetWakeWordEnabled(bool enabled);
     bool CanNavigate() const;
     bool ActivateVoiceByWakeWord();
@@ -193,11 +218,15 @@ CHECKS = r'''
 using Page = StopwatchAppState::Page;
 using Result = StopwatchApps::NavigationResult;
 using Work = StopwatchApps::Work;
-constexpr Page kExpectedPages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm};
+constexpr Page kExpectedPages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm, Page::BleRemote};
 // Independent expectations, not aliases of production kHomeOrder.
+#if CONFIG_STOPWATCH_BLE_REMOTE
+constexpr int kExpectedOrder[] = {0, 4, 1, 3, 5, 2};
+#else
 constexpr int kExpectedOrder[] = {0, 4, 1, 3, 2};
+#endif
 int Position(int app) {
-    for (int position = 0; position < 5; ++position) {
+    for (int position = 0; position < StopwatchAppState::kAppCount; ++position) {
         if (kExpectedOrder[position] == app) return position;
     }
     assert(false);
@@ -218,7 +247,9 @@ auto Snapshot(const StopwatchApps& apps) {
         apps.weather_.opens, apps.weather_.closes, apps.weather_.active,
         apps.work, apps.wake_requests, apps.settings_.voice_states,
         apps.overlay.hidden, foreground_moves, animation_starts, animation_deletes,
-        apps.alarm_.opens, apps.alarm_.closes, apps.alarm_.active, apps.alarm_.buttons);
+        apps.alarm_.opens, apps.alarm_.closes, apps.alarm_.active, apps.alarm_.buttons,
+        apps.ble_remote_.opens, apps.ble_remote_.closes, apps.ble_remote_.active, apps.ble_remote_.buttons,
+        StopwatchBleRemote::stops);
 }
 void Ready(StopwatchApps& apps) {
     apps.ObserveVoiceState(kDeviceStateIdle, true);
@@ -243,6 +274,7 @@ void AssertHome(const StopwatchApps& apps, int selected, int target) {
     assert(apps.navigation_target_ == target && !apps.overlay.hidden && !apps.home.hidden);
     assert(apps.settings_.object.hidden && apps.weather_.object.hidden && !apps.weather_.active);
     assert(apps.alarm_.object.hidden && !apps.alarm_.active);
+    assert(apps.ble_remote_.object.hidden && !apps.ble_remote_.active);
     assert(apps.badge.hidden && apps.editor_panel.hidden);
     assert(!apps.editing_ && !apps.editor_requested_.load());
     assert((apps.wake_requests == std::vector<bool>{false}));
@@ -260,7 +292,7 @@ void AssertNoManualInput(StopwatchApps& apps) {
 void CompleteRoute(StopwatchApps& apps, int target) {
     uint32_t settled_at = ticks;
     const int settings_opens = apps.settings_.opens, weather_opens = apps.weather_.opens;
-    const int alarm_opens = apps.alarm_.opens;
+    const int alarm_opens = apps.alarm_.opens, ble_opens = apps.ble_remote_.opens;
     const auto work = apps.work;
     int slides = 0;
     while (true) {
@@ -274,15 +306,15 @@ void CompleteRoute(StopwatchApps& apps, int target) {
         ticks = settled_at + 200;
         Poll(apps);
         if (selected == target) break;
-        const int forward = (Position(target) - Position(selected) + 5) % 5;
-        const int direction = forward <= 2 ? 1 : -1;
-        const int next = kExpectedOrder[(Position(selected) + (direction > 0 ? 1 : 4)) % 5];
+        const int forward = (Position(target) - Position(selected) + StopwatchAppState::kAppCount) % StopwatchAppState::kAppCount;
+        const int direction = forward <= StopwatchAppState::kAppCount / 2 ? 1 : -1;
+        const int next = kExpectedOrder[(Position(selected) + (direction > 0 ? 1 : StopwatchAppState::kAppCount - 1)) % StopwatchAppState::kAppCount];
         AssertHome(apps, next, target);
         assert(apps.home_animating_ && animation_active && animation_starts == starts + 1);
         assert(apps.home_direction_ == direction && apps.home_from_ == selected);
         assert(!apps.icons[selected].hidden && !apps.icons[next].hidden);
         assert(apps.settings_.opens == settings_opens && apps.weather_.opens == weather_opens);
-        assert(apps.alarm_.opens == alarm_opens);
+        assert(apps.alarm_.opens == alarm_opens && apps.ble_remote_.opens == ble_opens);
         assert(apps.work == work);
         AssertNoManualInput(apps);
         ticks += 300;
@@ -294,7 +326,7 @@ void CompleteRoute(StopwatchApps& apps, int target) {
         AnimationFrame(466);
         assert(!apps.home_animating_ && !animation_active && apps.icons[next].x == 133);
         settled_at = ticks;  // The entire next 200 ms must be idle, after the final frame.
-        assert(++slides <= 2);  // Five apps always have a route of at most two slides.
+        assert(++slides <= StopwatchAppState::kAppCount / 2);
     }
     assert(apps.state_.page() == kExpectedPages[target] && apps.state_.selection() == target);
     assert(apps.navigation_target_ == -1 && !apps.home_animating_ && !animation_active);
@@ -303,6 +335,8 @@ void CompleteRoute(StopwatchApps& apps, int target) {
     assert(apps.weather_.active == (target == 3));
     assert(apps.alarm_.opens == alarm_opens + (target == 4));
     assert(apps.alarm_.active == (target == 4));
+    assert(apps.ble_remote_.opens == ble_opens + (target == 5));
+    assert(apps.ble_remote_.active == (target == 5));
     assert((apps.wake_requests == std::vector<bool>{false, false}));
     assert(apps.work == work);  // Intermediate Home tiles must not start any app/editor.
     const auto snapshot = Snapshot(apps);
@@ -324,13 +358,13 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     const std::string test = argv[1];
     if (test == "wake_cleanup") {
-        // Home, Badge/editor, Settings, Weather and Alarms share cleanup.
-        for (int scenario = 0; scenario < 6; ++scenario) {
+        // Home, Badge/editor, Settings, Weather, Alarms and BLE Remote share cleanup.
+        for (int scenario = 0; scenario < (CONFIG_STOPWATCH_BLE_REMOTE ? 7 : 6); ++scenario) {
             StopwatchApps apps;
             const int index = scenario == 0 ? 3 : (scenario <= 2 ? 1 : scenario - 1);
             Foreground(apps, index, scenario == 0, scenario == 2);
             const int settings_closes = apps.settings_.closes, weather_closes = apps.weather_.closes;
-            const int alarm_closes = apps.alarm_.closes;
+            const int alarm_closes = apps.alarm_.closes, ble_closes = apps.ble_remote_.closes;
             const int starts = animation_starts;
             assert(apps.ActivateVoiceByWakeWord());
             assert(apps.state_.page() == Page::Voice && apps.state_.selection() == 0);
@@ -340,6 +374,8 @@ int main(int argc, char** argv) {
             assert(apps.weather_.closes == weather_closes + 1);
             assert(apps.alarm_.closes == alarm_closes + 1 && !apps.alarm_.active);
             assert(apps.alarm_.object.hidden);
+            assert(apps.ble_remote_.closes == ble_closes + CONFIG_STOPWATCH_BLE_REMOTE && !apps.ble_remote_.active);
+            assert(apps.ble_remote_.object.hidden);
             assert((apps.work == std::vector<Work>{Work::StopEditor}));
             assert((apps.wake_requests == std::vector<bool>{false, true}));
             assert(animation_starts == starts && !apps.home_animating_ && !animation_active);
@@ -364,7 +400,7 @@ int main(int argc, char** argv) {
         assert((apps.wake_requests == std::vector<bool>{false, true}));
         assert(apps.IsVoiceForeground() && apps.navigation_target_ == -1);
     } else if (test == "alarm_voice_cleanup") {
-        for (int index = 0; index < 5; ++index) {
+        for (int index = 0; index < StopwatchAppState::kAppCount; ++index) {
             for (bool home : {false, true}) {
                 StopwatchApps apps;
                 Foreground(apps, index, home, !home && index == 1);
@@ -410,7 +446,7 @@ int main(int argc, char** argv) {
             const auto snapshot = Snapshot(apps);
             assert(!apps.ActivateVoiceByWakeWord());
             assert(!apps.ActivateVoiceForAlarm() && !apps.CanPresentAlarm() && !apps.IsVoiceForeground());
-            for (int target : {0, 1, 2, 3, 4}) assert(apps.NavigateToApp(target) == Result::Unavailable);
+            for (int target = 0; target < StopwatchAppState::kAppCount; ++target) assert(apps.NavigateToApp(target) == Result::Unavailable);
             assert(Snapshot(apps) == snapshot);
         }
         for (DeviceState state : {kDeviceStateIdle, kDeviceStateConnecting, kDeviceStateListening,
@@ -420,21 +456,214 @@ int main(int argc, char** argv) {
             apps.ObserveVoiceState(state);
             assert(apps.CanNavigate() && apps.ActivateVoiceByWakeWord());
         }
+    } else if (test == "blocked_manual_navigation") {
+        for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            for (int target = 0; target < StopwatchAppState::kAppCount; ++target) {
+              for (bool initialized : {false, true}) {
+                StopwatchApps apps;
+                Foreground(apps, initialized ? target : 0);
+                apps.ObserveVoiceState(blocked);
+                assert(!apps.CanNavigate() && apps.state_.page() == Page::Voice && apps.overlay.hidden);
+                auto snapshot = Snapshot(apps);
+                apps.ShowHome();
+                apps.OpenSelected();
+                assert(Snapshot(apps) == snapshot);  // Direct Home cannot expose the overlay.
+
+                // A stale Home callback must not open any app, including BLE,
+                // even if its UI was previously closed or never initialized.
+                apps.state_.Open(target);
+                apps.state_.ShowHome();
+                snapshot = Snapshot(apps);
+                apps.OpenSelected();
+                assert(apps.HandleButton(2));
+                assert(Snapshot(apps) == snapshot);
+                apps.ObserveVoiceState(kDeviceStateIdle);
+                assert(apps.CanNavigate());
+                apps.OpenSelected();
+                assert(apps.state_.page() == kExpectedPages[target]);
+                assert(apps.ble_remote_.opens == (CONFIG_STOPWATCH_BLE_REMOTE && target == 5 ? 1 + initialized : 0));
+              }
+            }
+        }
+        // Startup must only enter Home via the allowed idle transition, including
+        // after a blocked state has been observed before the first idle event.
+        for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            StopwatchApps apps;
+            apps.ObserveVoiceState(blocked);
+            auto snapshot = Snapshot(apps);
+            apps.ShowHome();
+            apps.OpenSelected();
+            assert(Snapshot(apps) == snapshot && apps.boot_home_pending_);
+            apps.ObserveVoiceState(kDeviceStateIdle, true);
+            assert(!apps.boot_home_pending_ && apps.CanNavigate());
+            assert(apps.state_.page() == Page::Home && !apps.overlay.hidden);
+        }
+        // Pending startup still blocks remote/wake/open navigation even after
+        // Idle is observed without the normal neutral emotion. Explicit Home
+        // is the escape hatch for a persistent idle startup error.
+        StopwatchApps error;
+        error.ObserveVoiceState(kDeviceStateIdle);
+        assert(error.boot_home_pending_ && !error.CanNavigate());
+        auto error_snapshot = Snapshot(error);
+        error.OpenSelected();
+        assert(error.NavigateToApp(1) == Result::Unavailable && !error.ActivateVoiceByWakeWord());
+        assert(Snapshot(error) == error_snapshot);
+        error.ShowHome();
+        assert(!error.boot_home_pending_ && error.CanNavigate());
+        assert(error.state_.page() == Page::Home && !error.overlay.hidden);
+        StopwatchApps missing;
+        missing.overlay_ = nullptr;
+        auto snapshot = Snapshot(missing);
+        missing.ShowHome(); missing.OpenSelected();
+        assert(Snapshot(missing) == snapshot);
+    } else if (test == "stale_live_state") {
+        for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            for (bool pending : {false, true}) {
+                for (int target = 0; target < StopwatchAppState::kAppCount; ++target) {
+                    StopwatchApps apps;
+                    Foreground(apps, 0, true);
+                    apps.state_.Open(target);
+                    apps.state_.ShowHome();
+                    apps.boot_home_pending_ = pending;
+                    assert(apps.last_voice_state_ == kDeviceStateIdle);
+                    actual_device_state = blocked;
+                    const auto snapshot = Snapshot(apps);
+                    assert(!apps.CanNavigate());
+                    apps.ShowHome(); apps.OpenSelected();
+                    assert(apps.NavigateToApp(1) == Result::Unavailable);
+                    assert(!apps.ActivateVoiceByWakeWord() && !apps.ActivateVoiceForAlarm());
+                    assert(Snapshot(apps) == snapshot);
+                    actual_device_state = kDeviceStateIdle;
+                }
+            }
+        }
+    } else if (test == "pending_home_state_changes") {
+        for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            StopwatchApps apps;
+            apps.ObserveVoiceState(kDeviceStateIdle);  // Idle error, no neutral emotion.
+            assert(apps.boot_home_pending_ && apps.last_voice_state_ == kDeviceStateIdle);
+            const auto snapshot = Snapshot(apps);
+            block_on_read = blocked;
+            reads_before_block = 1;  // Exception's fresh read sees the new state.
+            assert(!apps.ShowHome());
+            assert(reads_before_block == -1 && actual_device_state == blocked);
+            assert(Snapshot(apps) == snapshot);
+            actual_device_state = kDeviceStateIdle;
+        }
+    } else if (test == "home_rejected_between_checks") {
+        for (DeviceState blocked : {kDeviceStateWifiConfiguring, kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            for (int operation = 0; operation < 3; ++operation) {
+                StopwatchApps apps;
+                Foreground(apps, 1);
+                const auto snapshot = Snapshot(apps);
+                block_on_read = blocked;
+                reads_before_block = 1;  // First CanNavigate passes; ShowHome must reject.
+                if (operation == 0) assert(!apps.ActivateVoiceByWakeWord());
+                if (operation == 1) assert(!apps.ActivateVoiceForAlarm());
+                if (operation == 2) assert(apps.NavigateToApp(3) == Result::Unavailable);
+                assert(reads_before_block == -1 && actual_device_state == blocked);
+                assert(Snapshot(apps) == snapshot);  // No voice, wake policy, route, or cleanup.
+                actual_device_state = kDeviceStateIdle;
+            }
+        }
+    } else if (test == "provisioning_manual") {
+        for (bool pending : {false, true}) {
+            for (bool observed : {false, true}) {
+                StopwatchApps apps;
+                if (!pending) Foreground(apps, 1);
+                actual_device_state = kDeviceStateWifiConfiguring;
+                if (observed) apps.ObserveVoiceState(actual_device_state);
+                assert(apps.ShowHome());
+                assert(!apps.boot_home_pending_ && apps.state_.page() == Page::Home);
+                assert(!apps.overlay.hidden && apps.last_voice_state_ == kDeviceStateWifiConfiguring);
+                assert(!apps.CanNavigate() && !apps.CanPresentAlarm());
+                assert(!apps.ActivateVoiceByWakeWord() && !apps.ActivateVoiceForAlarm());
+                assert(apps.NavigateToApp(1) == Result::Unavailable);
+                const auto snapshot = Snapshot(apps);
+                apps.ObserveVoiceState(actual_device_state);
+                assert(Snapshot(apps) == snapshot);
+                apps.state_.Open(0); apps.state_.ShowHome();
+                apps.OpenSelected();
+                assert(apps.state_.page() == Page::Voice && apps.overlay.hidden && !apps.wake_requests.back());
+                const int local = StopwatchAppState::kAppCount - 1;
+                apps.state_.Open(local); apps.state_.ShowHome();
+                apps.OpenSelected();
+                assert(apps.state_.page() == kExpectedPages[local] && !apps.wake_requests.back());
+                assert(actual_device_state == kDeviceStateWifiConfiguring);
+                actual_device_state = kDeviceStateActivating;
+                apps.ObserveVoiceState(actual_device_state);
+                assert(apps.state_.page() == Page::Voice && apps.overlay.hidden);
+                assert(!apps.wake_requests.back());
+                actual_device_state = kDeviceStateIdle;
+                apps.ObserveVoiceState(actual_device_state);
+                assert(apps.wake_requests.back());
+                actual_device_state = kDeviceStateWifiConfiguring;
+                apps.ObserveVoiceState(actual_device_state);
+                assert(apps.state_.page() == Page::Voice && apps.overlay.hidden);
+                actual_device_state = kDeviceStateIdle;
+            }
+        }
+        for (DeviceState intermediate : {kDeviceStateActivating, kDeviceStateUpgrading}) {
+            StopwatchApps apps;
+            actual_device_state = kDeviceStateWifiConfiguring;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(apps.ShowHome());
+            assert(apps.provisioning_conversation_restore_pending_);
+            const auto requests = apps.wake_requests;
+            actual_device_state = intermediate;
+            apps.ObserveVoiceState(kDeviceStateActivating);
+            assert(apps.provisioning_conversation_restore_pending_ && apps.wake_requests == requests);
+            if (intermediate == kDeviceStateUpgrading) apps.ObserveVoiceState(intermediate);
+            actual_device_state = kDeviceStateIdle;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(!apps.provisioning_conversation_restore_pending_ && apps.wake_requests.back());
+        }
+        {
+            StopwatchApps apps;
+            actual_device_state = kDeviceStateWifiConfiguring;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(apps.ShowHome());
+            actual_device_state = kDeviceStateActivating;
+            apps.ObserveVoiceState(actual_device_state);
+            apps.state_.Open(1); // A later local selection owns conversation policy.
+            actual_device_state = kDeviceStateIdle;
+            const auto requests = apps.wake_requests;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(apps.provisioning_conversation_restore_pending_ && apps.wake_requests == requests);
+            actual_device_state = kDeviceStateFatalError;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(!apps.provisioning_conversation_restore_pending_ && apps.wake_requests == requests);
+            actual_device_state = kDeviceStateIdle;
+        }
+        for (DeviceState terminal : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            StopwatchApps apps;
+            actual_device_state = kDeviceStateWifiConfiguring;
+            apps.ObserveVoiceState(actual_device_state);
+            assert(apps.ShowHome());
+            actual_device_state = terminal;  // Display has not observed terminal state yet.
+            const auto snapshot = Snapshot(apps);
+            assert(!apps.ShowHome());
+            apps.OpenSelected();
+            assert(Snapshot(apps) == snapshot);
+            apps.ObserveVoiceState(terminal);
+            assert(apps.overlay.hidden && apps.state_.page() == Page::Voice);
+            actual_device_state = kDeviceStateIdle;
+        }
     } else if (test == "invalid_and_busy") {
         StopwatchApps apps;
         Foreground(apps, 0);
         const auto before = Snapshot(apps);
-        for (int index : {INT_MIN, -1, 0, 5, INT_MAX}) {
+        for (int index : {INT_MIN, -1, 0, StopwatchAppState::kAppCount, INT_MAX}) {
             assert(apps.NavigateToApp(index) == Result::Unavailable);
             assert(Snapshot(apps) == before);  // Remote tools can never target Voice.
         }
         assert(apps.NavigateToApp(3) == Result::Accepted);
         const auto pending = Snapshot(apps);
-        for (int target : {1, 2, 3, 4}) {
+        for (int target = 1; target < StopwatchAppState::kAppCount; ++target) {
             assert(apps.NavigateToApp(target) == Result::Busy);
             assert(Snapshot(apps) == pending);  // Do not replace or extend an accepted route.
         }
-        for (int target : {0, -1, 5}) {
+        for (int target : {0, -1, StopwatchAppState::kAppCount}) {
             assert(apps.NavigateToApp(target) == Result::Unavailable);
             assert(Snapshot(apps) == pending);
         }
@@ -447,9 +676,9 @@ int main(int argc, char** argv) {
         assert(Snapshot(apps) == sliding);
         AssertNoManualInput(apps);
         apps.ShowHome();
-        AssertCancelled(apps, Page::Home, 2);
+        AssertCancelled(apps, Page::Home, CONFIG_STOPWATCH_BLE_REMOTE ? 4 : 2);
     } else if (test == "already_open") {
-        for (int index : {1, 2, 3, 4}) {
+        for (int index = 1; index < StopwatchAppState::kAppCount; ++index) {
             StopwatchApps apps;
             Foreground(apps, index, false, index == 1);
             const auto snapshot = Snapshot(apps);
@@ -460,8 +689,8 @@ int main(int argc, char** argv) {
             assert(Snapshot(apps) == snapshot);
         }
     } else if (test == "routes" || test == "home_routes") {
-        for (int from = 0; from < 5; ++from) {
-            for (int target : {1, 2, 3, 4}) {
+        for (int from = 0; from < StopwatchAppState::kAppCount; ++from) {
+            for (int target = 1; target < StopwatchAppState::kAppCount; ++target) {
                 if (test == "routes" && from == target) continue;
                 StopwatchApps apps;
                 Foreground(apps, from, test == "home_routes", test == "routes" && from == 1);
@@ -478,7 +707,7 @@ int main(int argc, char** argv) {
         }
     } else if (test == "animation_completion_dwell") {
         StopwatchApps apps;
-        Foreground(apps, 4);  // Alarm -> Badge is one visual edge in the five-app order.
+        Foreground(apps, 4);  // Alarm -> Badge is one visual edge in the six-app order.
         assert(apps.NavigateToApp(1) == Result::Accepted);
         ticks = 200;
         Poll(apps);
@@ -508,6 +737,7 @@ int main(int argc, char** argv) {
                     assert(apps.home_animating_ && animation_active);
                 }
                 const int selected = apps.state_.selection();
+                const int ble_stops = StopwatchBleRemote::stops;
                 if (test == "cancel_home") {
                     apps.ShowHome();
                     AssertCancelled(apps, Page::Home, selected);
@@ -521,6 +751,8 @@ int main(int argc, char** argv) {
                     assert(!apps.CanNavigate());
                     AssertCancelled(apps, Page::Voice, 0);
                 }
+                const bool terminal = test == "cancel_system" && which != 0;
+                assert(StopwatchBleRemote::stops == ble_stops + (CONFIG_STOPWATCH_BLE_REMOTE && terminal));
                 assert(apps.settings_.opens == 0 && apps.weather_.opens == 0);
                 assert(!apps.editing_ && !apps.editor_requested_.load() && !apps.weather_.active);
             }
@@ -583,10 +815,10 @@ def ui_source():
         source += next(line.strip() for line in header.splitlines()
                        if line.strip().startswith(token)) + "\n"
     source += "};\n"
-    source += next(line for line in apps.splitlines()
-                   if line.startswith("constexpr const char* kNames[]")) + "\n"
+    start = apps.index("constexpr const char* kNames[]")
+    source += apps[start:apps.index("};", start) + 2] + "\n"
     for signature in (
-        "void StopwatchApps::ShowHome()",
+        "bool StopwatchApps::ShowHome(",
         "void StopwatchApps::SetWakeWordEnabled(bool enabled)",
         "bool StopwatchApps::CanNavigate() const",
         "bool StopwatchApps::ActivateVoiceByWakeWord()",
@@ -606,7 +838,7 @@ def ui_source():
         "void StopwatchApps::Tick(lv_timer_t* timer)",
     ):
         source += function(apps, signature)
-    return source
+    return source + "\n#undef Application\n"
 
 
 @unittest.skipUnless(COMPILER, "requires a host C++ compiler")
@@ -616,20 +848,26 @@ class StopwatchNavigationTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="stopwatch-navigation-test-")
         cls.addClassCleanup(cls.tmp.cleanup)
         source = ui_source() + CHECKS
-        cls.binary = pathlib.Path(cls.tmp.name) / "stopwatch-navigation-test.exe"
-        result = subprocess.run(
-            [COMPILER, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(BOARD),
-             "-I", str(ROOT / "main"), "-x", "c++", "-", "-o", str(cls.binary)],
-            input=source, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, timeout=60,
-        )
-        if result.returncode:
-            raise AssertionError(result.stdout + result.stderr)
+        cls.binaries = {}
+        for ble in (0, 1):
+            binary = pathlib.Path(cls.tmp.name) / f"stopwatch-navigation-test-{ble}.exe"
+            result = subprocess.run(
+                [COMPILER, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(BOARD),
+                 "-I", str(ROOT / "main"), f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}",
+                 "-x", "c++", "-", "-o", str(binary)],
+                input=source, text=True, encoding="utf-8", errors="replace",
+                capture_output=True, timeout=60,
+            )
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            cls.binaries[ble] = binary
 
     def run_case(self, name):
-        result = subprocess.run([str(self.binary), name], capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=10)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                result = subprocess.run([str(binary), name], capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wake_directly_opens_voice_from_home_badge_editor_settings_and_weather_with_cleanup(self):
         self.run_case("wake_cleanup")
@@ -643,8 +881,23 @@ class StopwatchNavigationTests(unittest.TestCase):
     def test_alarm_voice_entry_cancels_waiting_and_sliding_routes(self):
         self.run_case("alarm_voice_cancels_route")
 
+    def test_provisioning_manual_home_local_apps_and_terminal_transitions(self):
+        self.run_case("provisioning_manual")
+
     def test_startup_missing_overlay_and_system_foreground_reject_wake_and_remote_navigation(self):
         self.run_case("unavailable")
+
+    def test_direct_home_and_open_cannot_bypass_system_lock_or_startup(self):
+        self.run_case("blocked_manual_navigation")
+
+    def test_current_blocked_state_rejects_navigation_even_before_display_observes_it(self):
+        self.run_case("stale_live_state")
+
+    def test_pending_home_exception_rechecks_state_after_initial_idle_read(self):
+        self.run_case("pending_home_state_changes")
+
+    def test_navigation_aborts_if_show_home_rejects_after_initial_state_check(self):
+        self.run_case("home_rejected_between_checks")
 
     def test_voice_invalid_targets_and_pending_requests_do_not_replace_or_restart_navigation(self):
         self.run_case("invalid_and_busy")
@@ -738,7 +991,7 @@ struct DisplayLockGuard {
     ~DisplayLockGuard() { if (acquired) --owner->lock_depth; }
     explicit operator bool() const { return acquired; }
 };
-struct StopwatchAlarmRuntime {
+struct FakeAlarmRuntime {
     LockOwner* owner = nullptr;
     int cancels = 0;
     void CancelForUser() {
@@ -749,8 +1002,8 @@ struct StopwatchAlarmRuntime {
 struct RoundLcdDisplay : LockOwner {
     StopwatchApps apps;
     StopwatchApps* apps_ = &apps;
-    StopwatchAlarmRuntime runtime{this};
-    StopwatchAlarmRuntime* alarm_runtime_ = &runtime;
+    FakeAlarmRuntime runtime{this};
+    FakeAlarmRuntime* alarm_runtime_ = &runtime;
     int policy_calls = 0, navigation_calls = 0;
     RoundLcdDisplay() {
         Foreground(apps, 0);
@@ -799,6 +1052,7 @@ void McpServer::ParseMessage(const std::string& request, ResponseSender sender) 
 MCP_CHECKS = r'''
 void Prepare(RoundLcdDisplay& display, int index, bool home = false, bool editor = false) {
     auto policy = std::move(display.apps.wake_policy_);
+    display.apps.ObserveVoiceState(kDeviceStateIdle);
     display.apps.ShowHome();  // Reuse the fixture after the preceding app/system scenario.
     Foreground(display.apps, index, home, editor);
     display.apps.wake_policy_ = std::move(policy);
@@ -860,20 +1114,37 @@ int main(int argc, char** argv) {
         for (const char* name : {"badge", "settings", "weather", "alarm"}) {
             assert(description.find(name) != std::string::npos);
         }
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        assert(description.find("canonical app parameter remote") != std::string::npos);
+        for (const char* name : {"BLE Remote", "蓝牙遥控", "蓝牙遥控器"}) {
+            assert(description.find(name) != std::string::npos);
+        }
+#else
+        for (const char* name : {"remote", "BLE Remote", "蓝牙遥控"}) {
+            assert(description.find(name) == std::string::npos);
+        }
+#endif
         auto* schema = Field(json.get(), "inputSchema");
         assert(Text(schema, "type") == "object");
         auto* properties = Field(schema, "properties");
         assert(cJSON_GetArraySize(properties) == 1);
         auto* property = Field(properties, "app");
-        assert(Text(property, "type") == "string" && Field(property, "maxLength")->valueint == 8);
+        assert(Text(property, "type") == "string" &&
+               Field(property, "maxLength")->valueint == (CONFIG_STOPWATCH_BLE_REMOTE ? 15 : 8));
         assert(!cJSON_GetObjectItemCaseSensitive(property, "default"));
         auto* required = Field(schema, "required");
         assert(cJSON_GetArraySize(required) == 1);
         assert(std::string(cJSON_GetArrayItem(required, 0)->valuestring) == "app");
         assert(events.empty() && app.main_tasks_.empty() && board.display.navigation_calls == 0);
-    } else if (test == "fifo_badge" || test == "fifo_settings" || test == "fifo_weather" || test == "fifo_alarm") {
-        const std::string name = test.substr(5);
-        const int index = name == "badge" ? 1 : name == "settings" ? 2 : name == "weather" ? 3 : 4;
+    } else if (test == "fifo_badge" || test == "fifo_settings" || test == "fifo_weather" ||
+               test == "fifo_alarm" || (CONFIG_STOPWATCH_BLE_REMOTE &&
+               (test == "fifo_remote_0" || test == "fifo_remote_1" || test == "fifo_remote_2" ||
+                test == "fifo_remote_3" || test == "fifo_remote_4"))) {
+        const std::string key = test.substr(5);
+        const char* remote_names[] = {"remote", "BLE Remote", "ble_remote", "蓝牙遥控", "蓝牙遥控器"};
+        const std::string name = key.compare(0, 7, "remote_") == 0 ? remote_names[key[7] - '0'] : key;
+        const int index = name == "badge" ? 1 : name == "settings" ? 2 : name == "weather" ? 3 :
+                          name == "alarm" ? 4 : 5;
         Request("{\"app\":\"" + name + "\"}");
         assert(app.main_tasks_.size() == 1 && events.empty());  // Main-task tool dispatch.
         app.FlushTurn();
@@ -888,6 +1159,7 @@ int main(int argc, char** argv) {
         assert(!app.protocol_closing_.load());
         app.FlushTurn();
         assert(board.display.navigation_calls == 1 && board.display.apps.navigation_target_ == index);
+        assert(board.display.runtime.cancels == 1);
         assert(board.display.apps.state_.page() == Page::Home);
         assert((events == std::vector<std::string>{"reply", "navigate"}));
         assert(!app.protocol_closing_.load());
@@ -908,12 +1180,25 @@ int main(int argc, char** argv) {
         Drain();
         assert((events == std::vector<std::string>{"reply"}));
         assert(board.display.navigation_calls == 1 && Snapshot(board.display.apps) == snapshot);
+        assert(board.display.runtime.cancels == 0);
         assert(!app.protocol_closing_.load());
         assert(ReplyText().find("Navigation scheduled") != std::string::npos);
     } else if (test == "invalid") {
-        for (const char* args : {"{}", "null", "{\"app\":true}", "{\"app\":1}",
-                "{\"app\":null}", "{\"app\":\"\"}", "{\"app\":\"voice\"}",
-                "{\"app\":\"home\"}", "{\"app\":\"BADGE\"}", "{\"app\":\"123456789\"}"}) {
+        std::vector<std::string> invalid = {"{}", "null", "{\"app\":true}", "{\"app\":1}",
+            "{\"app\":null}", "{\"app\":\"\"}", "{\"app\":\"voice\"}",
+            "{\"app\":\"home\"}", "{\"app\":\"BADGE\"}", "{\"app\":\"Remote\"}",
+            "{\"app\":\"REMOTE\"}", "{\"app\":\"ble remote\"}", "{\"app\":\"BLE remote\"}",
+            "{\"app\":\"BLE_REMOTE\"}", "{\"app\":\"remote \"}", "{\"app\":\" ble_remote\"}",
+            "{\"app\":\"蓝牙遥控器器\"}", "{\"app\":\"1234567890123456\"}",
+            "{\"app\":\"123456789012345\"}", "{\"app\":\"12345678\"}",
+            std::string("{\"app\":\"") + char(0xff) + "\"}"};
+#if !CONFIG_STOPWATCH_BLE_REMOTE
+        for (const char* name : {"remote", "BLE Remote", "ble_remote", "蓝牙遥控", "蓝牙遥控器"}) {
+            invalid.push_back(std::string("{\"app\":\"") + name + "\"}");
+        }
+        invalid.push_back("{\"app\":\"123456789\"}");
+#endif
+        for (const auto& args : invalid) {
             app.protocol.sent.clear();
             events.clear();
             Request(args);
@@ -923,6 +1208,20 @@ int main(int argc, char** argv) {
             auto reply = Json(app.protocol.sent.front());
             assert(cJSON_IsObject(Field(reply.get(), "error")));
             assert(!cJSON_GetObjectItemCaseSensitive(reply.get(), "result"));
+        }
+        // Property validation counts UTF-8 bytes; a boundary-length unknown
+        // name reaches the exact-match check, whereas one byte more does not.
+        for (int bytes : {CONFIG_STOPWATCH_BLE_REMOTE ? 15 : 8,
+                          CONFIG_STOPWATCH_BLE_REMOTE ? 16 : 9}) {
+            app.protocol.sent.clear();
+            events.clear();
+            Request("{\"app\":\"" + std::string(bytes, 'x') + "\"}");
+            Drain();
+            auto reply = Json(app.protocol.sent.front());
+            const auto message = Text(Field(reply.get(), "error"), "message");
+            assert((message.find("exceeds maximum") != std::string::npos) ==
+                   (bytes > (CONFIG_STOPWATCH_BLE_REMOTE ? 15 : 8)));
+            assert((events == std::vector<std::string>{"reply"}) && board.display.navigation_calls == 0);
         }
     } else if (test == "wrappers") {
         board.display.RegisterWakeHandler();
@@ -1058,7 +1357,159 @@ int main(int argc, char** argv) {
 '''
 
 
+ALARM_NAV_CHECKS = r'''
+using Result = StopwatchApps::NavigationResult;
+struct RealAlarmNavigationDisplay : LockOwner {
+    StopwatchApps apps;
+    StopwatchApps* apps_ = &apps;
+    StopwatchAlarmRuntime* alarm_runtime_;
+    explicit RealAlarmNavigationDisplay(StopwatchAlarmRuntime* runtime) : alarm_runtime_(runtime) {}
+    // DISPLAY_NAVIGATION
+};
+void ExecuteNavigation(RealAlarmNavigationDisplay& display, int target) {
+    auto& app = Application::GetInstance();
+    assert(app.main_tasks_.empty() && display.lock_depth == 0);
+    assert(display.ScheduleAppNavigation(target));
+    assert(app.main_tasks_.size() == 1);
+    app.FlushTurn();
+    assert(app.main_tasks_.size() == 1);
+    app.FlushTurn();
+    assert(app.main_tasks_.empty() && display.lock_depth == 0);
+}
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    const std::string scenario = argv[1];
+    const bool pending_restore = scenario.find("restore_") == 0;
+    const std::string outcome = pending_restore ? scenario.substr(8) : scenario;
+    Fixture f;
+    RealAlarmNavigationDisplay display(f.runtime.get());
+    f.on_hide = [&display] {
+        assert(display.lock_depth == 0);
+        DisplayLockGuard lock(&display);  // Production HideAlarm reacquires the display lock.
+        assert(lock);
+    };
+    Foreground(display.apps, 2);
+    auto& hooks = f.runtime;  // Real runtime owns all alarm state and callbacks.
+    f.DueNow({Due(1)});
+    f.Tick(120000);
+    assert(f.visible && hooks->IsActive() && f.p().desired && f.p().rings == 1);
+    if (pending_restore) {
+        hooks->Acknowledge();
+        assert(!hooks->IsActive() && !f.visible && !f.p().desired && !hooks->IsAudioReleased());
+    }
+    int target = 2;
+    if (outcome == "busy") {
+        display.apps.state_.ShowHome();
+        display.apps.RenderPage();
+        display.apps.navigation_target_ = 3;
+    } else if (outcome == "unavailable") {
+        display.apps.last_voice_state_ = kDeviceStateUpgrading;
+    } else if (outcome == "late_unavailable") {
+        target = 3;
+        block_on_read = kDeviceStateUpgrading;
+        reads_before_block = 1;  // Initial check succeeds, ShowHome fails its live check.
+    } else if (outcome == "accepted") {
+        target = 3;
+    } else {
+        assert(outcome == "already_open");
+    }
+    const int stops = f.p().stops, hides = f.hides, suspends = f.suspends;
+    const auto before = Snapshot(display.apps);
+    ExecuteNavigation(display, target);
+    if (outcome == "accepted") {
+        assert(display.apps.state_.page() == Page::Home && display.apps.navigation_target_ == 3);
+        assert(display.apps.navigation_generation() == std::get<8>(before) + 1);
+        assert(!hooks->IsActive() && !f.visible && !f.p().desired);
+        assert(f.p().stops == stops + !pending_restore);
+        assert(f.hides == hides + !pending_restore && f.suspends == suspends + !pending_restore);
+    } else {
+        assert(Snapshot(display.apps) == before);
+        assert(f.p().stops == stops && f.hides == hides && f.suspends == suspends);
+        if (!pending_restore) assert(hooks->IsActive() && f.visible && f.p().desired);
+    }
+    if (pending_restore) {
+        f.p().stopped = true;
+        f.Tick(200000);
+        f.Tick(320000);
+        assert(hooks->IsAudioReleased());
+        assert(f.restores == (outcome == "accepted" ? 0 : 1));
+    }
+    actual_device_state = kDeviceStateIdle;
+}
+'''
+
+
 CJSON = ROOT / "managed_components/espressif__cjson/cJSON"
+
+
+@unittest.skipUnless(COMPILER, "requires a host C++ compiler")
+class StopwatchNavigationAlarmEffectsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="stopwatch-navigation-alarm-test-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        directory = pathlib.Path(cls.tmp.name)
+        (directory / "sdkconfig.h").write_text(
+            "#pragma once\n#define CONFIG_STOPWATCH_LOCAL_APPS 1\n", encoding="utf-8")
+        board = (BOARD / "m5stack_stopwatch.cc").read_text(encoding="utf-8")
+        application = (ROOT / "main/application.cc").read_text(encoding="utf-8")
+        source = ui_source() + CHECKS[:CHECKS.index("int main(int argc, char** argv)")]
+        source += ALARM_HARNESS[:ALARM_HARNESS.index("void simultaneous_reminders()")]
+        source += r'''
+struct EventGroup { uint32_t bits = 0; };
+constexpr uint32_t MAIN_EVENT_SCHEDULE = 1;
+void xEventGroupSetBits(EventGroup* group, uint32_t bits) { group->bits |= bits; }
+class Application {
+public:
+    std::mutex mutex_;
+    std::deque<std::function<void()>> main_tasks_;
+    EventGroup event_group, *event_group_ = &event_group;
+    static Application& GetInstance() { static Application app; return app; }
+    void Schedule(std::function<void()>&& callback);
+    void FlushTurn();
+};
+struct LockOwner { bool lock_allowed = true; int lock_depth = 0; };
+struct DisplayLockGuard {
+    LockOwner* owner;
+    bool acquired;
+    explicit DisplayLockGuard(LockOwner* value) : owner(value), acquired(value->lock_allowed) {
+        if (acquired) { assert(owner->lock_depth == 0); ++owner->lock_depth; }
+    }
+    ~DisplayLockGuard() { if (acquired) --owner->lock_depth; }
+    explicit operator bool() const { return acquired; }
+};
+#define ESP_LOGW(...) ((void)0)
+'''
+        source += function(application, "void Application::Schedule(")
+        source += "void Application::FlushTurn() {\nconst auto bits = event_group.bits; event_group.bits = 0;\n"
+        source += function(application, "if (bits & MAIN_EVENT_SCHEDULE)")
+        source += "}\n"
+        source += ALARM_NAV_CHECKS.replace(
+            "// DISPLAY_NAVIGATION", function(board, "bool ScheduleAppNavigation(int index)"))
+        driver = directory / "navigation_alarm_driver.cc"
+        driver.write_text(source, encoding="utf-8")
+        cls.binaries = {}
+        for ble in (0, 1):
+            binary = directory / f"navigation-alarm-{ble}.exe"
+            result = subprocess.run(
+                [COMPILER, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(directory),
+                 "-I", str(BOARD), "-I", str(ROOT / "main"),
+                 f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}", str(driver),
+                 str(BOARD / "stopwatch_alarm_runtime.cc"), "-o", str(binary)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            cls.binaries[ble] = binary
+
+    def test_navigation_preserves_or_cancels_real_alarm_and_pending_restore(self):
+        for ble, binary in self.binaries.items():
+            for prefix in ("", "restore_"):
+                for outcome in ("already_open", "busy", "unavailable", "late_unavailable", "accepted"):
+                    with self.subTest(ble_remote=ble, scenario=prefix + outcome):
+                        result = subprocess.run([str(binary), prefix + outcome], capture_output=True,
+                                                text=True, encoding="utf-8", errors="replace", timeout=10)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 @unittest.skipUnless(COMPILER and (CJSON / "cJSON.c").is_file(),
@@ -1132,28 +1583,37 @@ class StopwatchNavigationToolTests(unittest.TestCase):
         source += MCP_CHECKS
         driver = directory / "navigation_tool_driver.cc"
         driver.write_text(source, encoding="utf-8")
-        cls.binary = directory / "stopwatch-navigation-tool-test.exe"
-        result = subprocess.run(
-            [COMPILER, "-std=c++23", "-fno-exceptions", "-Wall", "-Wextra", "-Werror",
-             "-I", str(directory), "-I", str(BOARD), "-I", str(ROOT / "main"), "-I", str(CJSON),
-             str(driver), "-x", "c++", str(CJSON / "cJSON.c"), "-o", str(cls.binary)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-        )
-        if result.returncode:
-            raise AssertionError(result.stdout + result.stderr)
+        cls.binaries = {}
+        for ble in (0, 1):
+            binary = directory / f"stopwatch-navigation-tool-test-{ble}.exe"
+            result = subprocess.run(
+                [COMPILER, "-std=c++23", "-fno-exceptions", "-Wall", "-Wextra", "-Werror",
+                 f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}", "-I", str(directory), "-I", str(BOARD),
+                 "-I", str(ROOT / "main"), "-I", str(CJSON), str(driver),
+                 "-x", "c++", str(CJSON / "cJSON.c"), "-o", str(binary)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            cls.binaries[ble] = binary
 
-    def run_case(self, name):
-        result = subprocess.run([str(self.binary), name], capture_output=True,
-                                text=True, encoding="utf-8", errors="replace", timeout=10)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    def run_case(self, name, ble_values=(0, 1)):
+        for ble in ble_values:
+            with self.subTest(ble_remote=ble):
+                result = subprocess.run([str(self.binaries[ble]), name], capture_output=True,
+                                        text=True, encoding="utf-8", errors="replace", timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_voice_visible_app_tool_schema_has_one_required_string_with_eight_byte_limit(self):
+    def test_voice_visible_app_tool_schema_has_one_required_string_with_configured_byte_limit(self):
         self.run_case("schema")
 
-    def test_badge_settings_and_weather_replies_send_before_two_hop_navigation_and_close_policy(self):
+    def test_existing_apps_and_remote_aliases_reply_before_navigation_and_close_policy(self):
         for name in ("badge", "settings", "weather", "alarm"):
             with self.subTest(app=name):
                 self.run_case("fifo_" + name)
+        for alias in range(5):
+            with self.subTest(remote_alias=alias):
+                self.run_case(f"fifo_remote_{alias}", ble_values=(1,))
 
     def test_scheduled_result_does_not_claim_target_entry_when_ui_is_already_open_busy_or_unavailable(self):
         for state in ("already_open", "busy", "unavailable"):

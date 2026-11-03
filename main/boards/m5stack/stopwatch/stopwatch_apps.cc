@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <ctime>
 
+#include "application.h"
 #include "lvgl_theme.h"
 
 LV_FONT_DECLARE(font_noto_sans_basic_20_4);
@@ -24,7 +25,12 @@ LV_IMAGE_DECLARE(icon_clock);
 
 namespace {
 constexpr const char* kTag = "StopwatchApps";
-constexpr const char* kNames[] = {"XiaoZhi", "Badge", "Settings", "Weather", "Alarms"};
+constexpr const char* kNames[] = {
+    "XiaoZhi",    "Badge", "Settings", "Weather", "Alarms",
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    "BLE Remote",
+#endif
+};
 }  // namespace
 
 StopwatchApps::StopwatchApps(Display* display, std::function<void(bool)> wake_policy,
@@ -116,6 +122,16 @@ void StopwatchApps::DrawHomeIcon(lv_obj_t* parent, int index) {
         shape(84, 67, 80, 84, LV_RADIUS_CIRCLE, 0xF4F5F0);
         shape(133, 100, 44, 54, LV_RADIUS_CIRCLE, 0xF4F5F0);
         shape(68, 120, 87, 34, 17, 0xF4F5F0);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    } else if (index == 5) {
+        // A simple remote control glyph, built from the same primitives as Home.
+        shape(48, 18, 104, 164, 28, 0x4AD78C);
+        shape(59, 30, 82, 140, 20, 0x17352B);
+        shape(82, 45, 36, 36, LV_RADIUS_CIRCLE, 0x4AD78C);
+        shape(72, 101, 24, 24, LV_RADIUS_CIRCLE, 0x9CE9D2);
+        shape(104, 101, 24, 24, LV_RADIUS_CIRCLE, 0x9CE9D2);
+        shape(72, 135, 56, 10, 5, 0x9CE9D2);
+#endif
     }
 }
 
@@ -242,6 +258,9 @@ void StopwatchApps::Setup(lv_obj_t* screen) {
     settings_.Setup(overlay_);
     weather_.Setup(overlay_);
     alarm_.Setup(overlay_);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    ble_remote_.Setup(overlay_);
+#endif
 
     work_queue_ = xQueueCreate(8, sizeof(Work));
     TaskHandle_t worker = nullptr;
@@ -299,6 +318,11 @@ void StopwatchApps::LogThemeState() const {
             break;
         case StopwatchAppState::Page::Alarm:
             page = "alarm";
+            break;
+        case StopwatchAppState::Page::BleRemote:
+#if CONFIG_STOPWATCH_BLE_REMOTE
+            page = "ble-remote";
+#endif
             break;
     }
     const int hidden =
@@ -489,6 +513,9 @@ void StopwatchApps::RenderPage() {
     lv_obj_add_flag(settings_.root(), LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(weather_.root(), LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(alarm_.root(), LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    lv_obj_add_flag(ble_remote_.root(), LV_OBJ_FLAG_HIDDEN);
+#endif
     if (voice) {
         lv_obj_add_flag(overlay_, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -509,6 +536,10 @@ void StopwatchApps::RenderPage() {
         lv_obj_remove_flag(weather_.root(), LV_OBJ_FLAG_HIDDEN);
     } else if (page == StopwatchAppState::Page::Alarm) {
         lv_obj_remove_flag(alarm_.root(), LV_OBJ_FLAG_HIDDEN);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    } else if (page == StopwatchAppState::Page::BleRemote) {
+        lv_obj_remove_flag(ble_remote_.root(), LV_OBJ_FLAG_HIDDEN);
+#endif
     }
 }
 
@@ -518,9 +549,31 @@ void StopwatchApps::SetWakeWordEnabled(bool enabled) {
     }
 }
 
-void StopwatchApps::ShowHome() {
-    if (overlay_ == nullptr) {
-        return;
+bool StopwatchApps::ShowHome(bool allow_provisioning) {
+    // An explicit Home request may dismiss an idle startup error without
+    // waiting for the normal neutral emotion; check the current state again
+    // so the exception cannot override a more recent navigation lock.
+    const auto current = Application::GetInstance().GetDeviceState();
+    const bool provisioning_home =
+        allow_provisioning && overlay_ != nullptr && current == kDeviceStateWifiConfiguring &&
+        last_voice_state_ != kDeviceStateUpgrading && last_voice_state_ != kDeviceStateFatalError;
+    if ((!CanNavigate() && !provisioning_home &&
+         !(overlay_ != nullptr && boot_home_pending_ && last_voice_state_ == kDeviceStateIdle &&
+           Application::GetInstance().GetDeviceState() == kDeviceStateIdle)) ||
+        (provisioning_home &&
+         Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring)) {
+        return false;
+    }
+    // Consume a not-yet-observed provisioning transition before showing Home.
+    // Otherwise the next display poll would immediately hide the requested page.
+    if (provisioning_home && last_voice_state_ != kDeviceStateWifiConfiguring) {
+        last_voice_state_ = kDeviceStateWifiConfiguring;
+        settings_.ObserveVoiceState(last_voice_state_);
+    }
+    if (provisioning_home) {
+        provisioning_conversation_restore_pending_ = true;
+    } else if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        provisioning_conversation_restore_pending_ = false;
     }
     boot_home_pending_ = false;
     ++navigation_generation_;
@@ -528,18 +581,27 @@ void StopwatchApps::ShowHome() {
     settings_.Close();
     weather_.Close();
     alarm_.Close();
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    ble_remote_.Close();
+#endif
     editing_ = false;
     editor_requested_.store(false);
     QueueWork(Work::StopEditor);
     state_.ShowHome();
     SetWakeWordEnabled(false);
     RenderPage();
+    return true;
 }
 
 bool StopwatchApps::CanNavigate() const {
+    const auto current = Application::GetInstance().GetDeviceState();
     return overlay_ != nullptr && !boot_home_pending_ &&
            last_voice_state_ != kDeviceStateWifiConfiguring &&
-           last_voice_state_ != kDeviceStateUpgrading && last_voice_state_ != kDeviceStateFatalError;
+           last_voice_state_ != kDeviceStateUpgrading &&
+           last_voice_state_ != kDeviceStateFatalError &&
+           last_voice_state_ != kDeviceStateActivating && current != kDeviceStateWifiConfiguring &&
+           current != kDeviceStateActivating && current != kDeviceStateUpgrading &&
+           current != kDeviceStateFatalError;
 }
 
 bool StopwatchApps::ActivateVoiceByWakeWord() {
@@ -552,7 +614,9 @@ bool StopwatchApps::ActivateVoiceByWakeWord() {
         SetWakeWordEnabled(true);
         return true;
     }
-    ShowHome();
+    if (!ShowHome(false)) {
+        return false;
+    }
     state_.ShowVoice();
     SetWakeWordEnabled(true);
     RenderPage();
@@ -563,7 +627,9 @@ bool StopwatchApps::ActivateVoiceForAlarm() {
     if (!CanNavigate()) {
         return false;
     }
-    ShowHome();
+    if (!ShowHome(false)) {
+        return false;
+    }
     state_.ShowVoice();
     SetWakeWordEnabled(true);
     RenderPage();
@@ -581,7 +647,9 @@ StopwatchApps::NavigationResult StopwatchApps::NavigateToApp(int index) {
     if (navigation_target_ >= 0) {
         return NavigationResult::Busy;
     }
-    ShowHome();
+    if (!ShowHome(false)) {
+        return NavigationResult::Unavailable;
+    }
     navigation_target_ = index;
     navigation_tick_ = lv_tick_get();
     return NavigationResult::Accepted;
@@ -618,24 +686,44 @@ void StopwatchApps::AdvanceNavigation() {
             target = i;
         }
     }
-    const int forward = (target - position + StopwatchAppState::kAppCount) %
-                        StopwatchAppState::kAppCount;
+    const int forward =
+        (target - position + StopwatchAppState::kAppCount) % StopwatchAppState::kAppCount;
     AnimateHome(forward <= StopwatchAppState::kAppCount / 2 ? 1 : -1);
 }
 
 void StopwatchApps::OpenSelected() {
-    if (state_.page() != StopwatchAppState::Page::Home || home_animating_ || navigation_target_ >= 0) {
+    const auto current = Application::GetInstance().GetDeviceState();
+    const bool provisioning_local = overlay_ != nullptr && !boot_home_pending_ &&
+                                    current == kDeviceStateWifiConfiguring &&
+                                    last_voice_state_ == kDeviceStateWifiConfiguring;
+    if ((!CanNavigate() && !provisioning_local) ||
+        (provisioning_local &&
+         Application::GetInstance().GetDeviceState() != kDeviceStateWifiConfiguring) ||
+        state_.page() != StopwatchAppState::Page::Home || home_animating_ ||
+        navigation_target_ >= 0) {
         return;
     }
-    boot_home_pending_ = false;
     ++navigation_generation_;
     state_.OpenSelected();
+    if (state_.page() != StopwatchAppState::Page::Voice) {
+        provisioning_conversation_restore_pending_ = false;
+    }
+    if (provisioning_local && state_.page() == StopwatchAppState::Page::Voice) {
+        // Reveal the existing provisioning prompt, without enabling conversation.
+        SetWakeWordEnabled(false);
+        RenderPage();
+        return;
+    }
     if (state_.page() == StopwatchAppState::Page::Settings) {
         settings_.Open();
     } else if (state_.page() == StopwatchAppState::Page::Weather) {
         weather_.Open();
     } else if (state_.page() == StopwatchAppState::Page::Alarm) {
         alarm_.Open();
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    } else if (state_.page() == StopwatchAppState::Page::BleRemote) {
+        ble_remote_.Open();
+#endif
     }
     SetWakeWordEnabled(state_.page() == StopwatchAppState::Page::Voice);
     RenderPage();
@@ -672,6 +760,11 @@ bool StopwatchApps::HandleButton(int button) {
         case StopwatchAppState::Page::Alarm:
             alarm_.HandleButton(button);
             break;
+        case StopwatchAppState::Page::BleRemote:
+#if CONFIG_STOPWATCH_BLE_REMOTE
+            ble_remote_.HandleButton(button);
+#endif
+            break;
         case StopwatchAppState::Page::Badge:
             if (editing_) {
                 StopEditor();
@@ -689,24 +782,58 @@ void StopwatchApps::ObserveVoiceState(DeviceState state, bool allow_boot_home) {
     if (overlay_ == nullptr) {
         return;
     }
+    const auto previous_state = last_voice_state_;
+    const bool state_changed = state != previous_state;
+    if (state_changed) {
+        last_voice_state_ = state;
+        settings_.ObserveVoiceState(state);
+    }
     // Idle alone also occurs before startup errors; wait for the normal idle UI.
     if (boot_home_pending_ && allow_boot_home && state == kDeviceStateIdle) {
-        ShowHome();
+        boot_home_pending_ = false;
+        ShowHome(false);
     }
-    if (state == last_voice_state_) {
+    // Restore only after activation has really finished. Keep the responsibility
+    // through an upgrade or coalesced display observation; never enable while a
+    // local page owns the foreground or after a terminal error.
+    if (state == kDeviceStateFatalError) {
+        provisioning_conversation_restore_pending_ = false;
+    } else if (provisioning_conversation_restore_pending_ && state == kDeviceStateIdle &&
+               state_.page() == StopwatchAppState::Page::Voice &&
+               Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        SetWakeWordEnabled(true);
+        // Display observation can lag a concurrent transition. Retain responsibility
+        // unless Idle was still current after changing the policy.
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            provisioning_conversation_restore_pending_ = false;
+        }
+    }
+    if (!state_changed) {
         return;
     }
-    last_voice_state_ = state;
-    settings_.ObserveVoiceState(state);
     // Normal conversation states never replace a deliberately selected local page.
     // System setup/errors remain visible without implicitly enabling wake detection.
     if (state == kDeviceStateWifiConfiguring || state == kDeviceStateUpgrading ||
-        state == kDeviceStateFatalError) {
+        state == kDeviceStateFatalError ||
+        (state == kDeviceStateActivating && previous_state == kDeviceStateWifiConfiguring)) {
+        if (state == kDeviceStateWifiConfiguring ||
+            (previous_state == kDeviceStateWifiConfiguring &&
+             (state == kDeviceStateActivating || state == kDeviceStateUpgrading))) {
+            // Provisioning may force Voice from a local page whose policy was
+            // already disabled. Restore it only after activation reaches Idle.
+            provisioning_conversation_restore_pending_ = true;
+        }
         ++navigation_generation_;
         navigation_target_ = -1;
         settings_.Close();
         weather_.Close();
         alarm_.Close();
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        ble_remote_.Close();
+        if (state == kDeviceStateUpgrading || state == kDeviceStateFatalError) {
+            StopwatchBleRemote::Stop();
+        }
+#endif
         editing_ = false;
         editor_requested_.store(false);
         QueueWork(Work::StopEditor);

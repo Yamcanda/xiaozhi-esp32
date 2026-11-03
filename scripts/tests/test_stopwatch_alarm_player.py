@@ -50,12 +50,16 @@ inline bool fail_create = false;
 struct MotorEvent { uint64_t at; bool on; };
 inline std::vector<MotorEvent> motor;
 inline std::function<void(bool)> motor_hook;
+inline int high_failures = 0, low_failures = 0;
 inline void CheckWorker() { assert(std::this_thread::get_id() == worker_id); }
 inline uint64_t Now() { std::lock_guard<std::mutex> lock(mutex); return now; }
-inline void SetMotor(bool on) {
+inline bool SetMotor(bool on) {
     CheckWorker();
     motor.push_back({Now(), on});
     if (motor_hook) motor_hook(on);
+    auto& failures = on ? high_failures : low_failures;
+    if (failures) { --failures; return false; }
+    return true;
 }
 inline void Parked() {
     std::unique_lock<std::mutex> lock(mutex);
@@ -356,6 +360,175 @@ void MotorCancellation() {
     }
     Join();
 }
+void HapticBasic() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        player.RequestHaptic(); // No lazy start or delayed replay.
+        assert(creates == 0 && player.IsStopped());
+        assert(player.Start());
+        player.RequestHaptic(); // Initial motor-off is not acknowledged yet.
+        Parked();
+        assert(player.IsStopped() && motor.size() == 1);
+        for (int i = 0; i < 1000; ++i) player.RequestHaptic();
+        assert(!player.IsStopped() && motor.size() == 1);
+        Step();
+        const auto start = Now();
+        assert(motor.size() == 2 && motor.back().on && audio.submissions.empty());
+        for (int i = 0; i < 1000; ++i) player.RequestHaptic();
+        Step(); assert(motor.back().on && !player.IsStopped());
+        Step();
+        assert(!motor.back().on && motor.back().at == start + 40 && player.IsStopped());
+        CheckSilent(audio, player); // No backlog from rapid clicks.
+        player.RequestHaptic();
+        assert(!player.IsStopped());
+        Step(); assert(motor.back().on);
+        Step(40); assert(player.IsStopped() && !motor.back().on);
+        CheckSilent(audio, player);
+    }
+    Join();
+}
+void HapticStopAndPriority() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        Initial(audio, player);
+        player.RequestHaptic(); player.SetRinging(false);
+        assert(!player.IsStopped()); Step(); CheckSilent(audio, player);
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        player.SetRinging(false); player.RequestHaptic();
+        assert(!player.IsStopped()); Step(); CheckSilent(audio, player);
+        // An independently requested click after the stop ack is allowed.
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        const auto haptic_count = motor.size();
+        player.SetRinging(true); Step(40); // Preempt exactly at the click deadline.
+        assert(motor.size() == haptic_count && motor.back().on && audio.submissions.size() == 2);
+        const auto alarm_start = Now();
+        const auto count = motor.size();
+        for (int i = 0; i < 100; ++i) player.RequestHaptic();
+        Step(40); // The preempted haptic deadline cannot turn off the alarm.
+        assert(motor.size() == count && motor.back().on && !player.IsStopped());
+        TickTo(alarm_start + 80); assert(!motor.back().on);
+        player.SetRinging(false); player.RequestHaptic();
+        assert(!player.IsStopped()); Step(); CheckSilent(audio, player);
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        Step(40); assert(player.IsStopped() && !motor.back().on);
+        CheckSilent(audio, player);
+    }
+    Join();
+}
+void HapticCallbackRaces() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        Initial(audio, player);
+        motor_hook = [&](bool on) {
+            if (on) { player.SetRinging(false); player.RequestHaptic(); }
+        };
+        player.RequestHaptic(); Step();
+        assert(motor.back().on && !player.IsStopped());
+        Step(); CheckSilent(audio, player);
+        motor_hook = [&](bool on) {
+            if (!on) player.SetRinging(true);
+        };
+        player.RequestHaptic(); Step(); Step(40);
+        assert(!player.IsStopped());
+        Step(); assert(motor.back().on && audio.submissions.size() == 2);
+        motor_hook = {};
+        player.SetRinging(false); Step(); CheckSilent(audio, player);
+    }
+    Join();
+}
+void HapticConcurrent() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        Initial(audio, player);
+        std::vector<std::thread> callers;
+        for (int i = 0; i < 8; ++i) callers.emplace_back([&] {
+            for (int n = 0; n < 1000; ++n) player.RequestHaptic();
+        });
+        for (auto& thread : callers) thread.join();
+        assert(!player.IsStopped());
+        Step(); assert(motor.size() == 2 && motor.back().on);
+        Step(40); assert(player.IsStopped() && !motor.back().on);
+        CheckSilent(audio, player);
+    }
+    Join();
+}
+void HapticFailureAndTeardown() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        fail_create = true;
+        assert(!player.Start());
+        player.RequestHaptic(); assert(player.IsStopped() && motor.empty());
+        fail_create = false;
+        assert(player.Start()); Parked(); CheckSilent(audio, player);
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+    }
+    Join(); assert(!motor.back().on && audio.submissions.empty());
+}
+void MotorFailures() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        low_failures = 2;
+        assert(player.Start()); Parked();
+        assert(player.IsStopped() && motor.size() == 1 && !motor.back().on);
+        player.RequestHaptic(); assert(player.IsStopped());
+        player.SetRinging(true); Step();
+        assert(audio.submissions.size() == 2 && OnTimes().empty());
+        TickTo(1999); assert(motor.size() == 1);
+        Step(1); assert(motor.size() == 2 && !motor.back().on);
+        TickTo(2999); assert(motor.size() == 2 && OnTimes().empty());
+        Step(1); assert(motor.size() == 3 && !motor.back().on);
+        player.SetRinging(false); Step(); assert(player.IsStopped());
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        low_failures = 2;
+        Step(40); assert(!motor.back().on && player.IsStopped());
+        const auto failed_at = Now();
+        player.RequestHaptic(); assert(player.IsStopped());
+        TickTo(failed_at + 999); assert(motor.back().at == failed_at);
+        Step(1); assert(!motor.back().on && motor.back().at == failed_at + 1000);
+        TickTo(failed_at + 2000); assert(!motor.back().on);
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        Step(40); assert(player.IsStopped());
+        high_failures = 1; low_failures = 2;
+        player.RequestHaptic(); Step(); assert(motor.back().on && !player.IsStopped());
+        const auto high_at = Now();
+        Step(); assert(!motor.back().on && motor.back().at == high_at + 20 && player.IsStopped());
+        const auto count = OnTimes().size();
+        player.SetRinging(true); Step();
+        assert(OnTimes().size() == count && audio.submissions.size() >= 4);
+        player.SetRinging(false); Step(); assert(player.IsStopped());
+        TickTo(high_at + 1020); assert(!motor.back().on);
+        TickTo(high_at + 2020); assert(!motor.back().on);
+        player.RequestHaptic(); Step(); assert(OnTimes().size() == count + 1);
+        Step(40); assert(player.IsStopped());
+    }
+    Join();
+}
+void CancelHaptic() {
+    AudioService audio;
+    {
+        StopwatchAlarmPlayer player(audio, SetMotor);
+        Initial(audio, player);
+        player.RequestHaptic(); player.CancelHaptic();
+        assert(!player.IsStopped()); Step(); assert(player.IsStopped() && OnTimes().empty());
+        player.RequestHaptic(); Step(); assert(motor.back().on);
+        player.CancelHaptic(); assert(!player.IsStopped()); Step();
+        assert(player.IsStopped() && !motor.back().on);
+        player.SetRinging(true); Step(); assert(motor.back().on);
+        player.CancelHaptic(); Step(); assert(!player.IsStopped() && motor.back().on);
+        player.SetRinging(false); Step(); assert(player.IsStopped());
+        motor_hook = [&](bool on) { if (on) player.CancelHaptic(); };
+        player.RequestHaptic(); Step(); assert(!player.IsStopped() && motor.back().on);
+        Step(); assert(player.IsStopped() && !motor.back().on);
+        motor_hook = {};
+    }
+    Join();
+}
 void PacketFixture(bool dump) {
     AudioService audio;
     {
@@ -412,6 +585,13 @@ int main(int argc,char** argv) {
     else if (scenario == "optional_motor") OptionalMotor();
     else if (scenario == "teardown") Teardown();
     else if (scenario == "motor_cancel") MotorCancellation();
+    else if (scenario == "haptic_basic") HapticBasic();
+    else if (scenario == "haptic_stop_priority") HapticStopAndPriority();
+    else if (scenario == "haptic_callback_races") HapticCallbackRaces();
+    else if (scenario == "haptic_concurrent") HapticConcurrent();
+    else if (scenario == "haptic_failure_teardown") HapticFailureAndTeardown();
+    else if (scenario == "motor_failures") MotorFailures();
+    else if (scenario == "cancel_haptic") CancelHaptic();
     else if (scenario == "packets" || scenario == "dump") PacketFixture(scenario == "dump");
     else assert(false);
 }
@@ -491,6 +671,27 @@ class StopwatchAlarmPlayerTests(unittest.TestCase):
 
     def test_request_from_motor_callback_never_submits_audio(self):
         self.scenario("motor_cancel")
+
+    def test_haptic_pulses_are_bounded_and_coalesced(self):
+        self.scenario("haptic_basic")
+
+    def test_haptic_cancellation_stop_ack_and_alarm_priority(self):
+        self.scenario("haptic_stop_priority")
+
+    def test_haptic_callback_stop_and_alarm_races(self):
+        self.scenario("haptic_callback_races")
+
+    def test_concurrent_haptic_requests_coalesce(self):
+        self.scenario("haptic_concurrent")
+
+    def test_haptic_failed_start_and_teardown(self):
+        self.scenario("haptic_failure_teardown")
+
+    def test_motor_faults_retry_low_and_preserve_alarm_audio(self):
+        self.scenario("motor_failures")
+
+    def test_cancel_haptic_never_cancels_alarm(self):
+        self.scenario("cancel_haptic")
 
     def test_static_packets_use_real_demuxer_and_protocol_type(self):
         self.scenario("packets")

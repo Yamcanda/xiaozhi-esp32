@@ -23,20 +23,35 @@ FONT_COMPONENT = ROOT / "managed_components/78__xiaozhi-fonts"
 OUTPUT = ROOT / "main/boards/m5stack/stopwatch/stopwatch_weather_fonts.c"
 LICENSE = OUTPUT.with_suffix(".LICENSE.txt")
 
-# Controlled offline vocabulary shared by Weather and Settings. Arbitrary city
-# names use the service's deterministic ASCII fallback, not transient chat glyphs.
+# Controlled offline vocabulary shared by Weather, Settings and BLE Remote.
+# Arbitrary city names use the service's deterministic ASCII fallback, not
+# transient chat glyphs. BLE uses the basic fallback for ASCII not already in
+# the subset and punctuation; LVGL handles line breaks.
 CONDITIONS = "晴晴夜多云雾雨雪雷雨未知"
 CITIES = "北京上海广州深圳杭州成都重庆武汉南京西安香港台北"
 SETTINGS_TEXT = "天气位置自动手动城市搜索确认取消返回选择最近常用更新配置已变化失败离线定位中加载忙重试保存成功"
+BLE_REMOTE_TEXT_20 = (
+    "启动中...媒体滑动暂停上一页下一页上曲下曲音量A/B: 上一/下一  双击B: 切换"
+    "在主机蓝牙设置中配对配对长按A+B: 返回主页无法清除配对记录返回"
+    "离开页面后蓝牙\n可能保持连接启动失败，请点重试断开重启重试不可用已停止"
+    "启动遥控后配对配对开放中(60秒)等待已配对主机在蓝牙设置中选择\nStopwatch Remote"
+    "已连接，未就绪等待主机就绪已连接出错，请点重试点重试以重新启动"
+    "出错，请重启设备请重启设备已请求断开忙，请重试请先重启设备已请求配对"
+    "已请求启动，请再点配对启动失败，请重试请先连接主机发送失败，请重试"
+    "重复配对被拒绝请查看设备说明清除所有配对蓝牙隐私数据需重新准备正在及当前系统"
+    "触觉反馈: 关触觉反馈: 开"
+)
+BLE_REMOTE_TEXT_30 = "连接设备配对开放中连接中连接出错设备设置"
 TEXT_16 = "更新" + "".join(chr(cp) for cp in range(0x20, 0x7F))
 TEXT_20 = (
     CONDITIONS + CITIES + SETTINGS_TEXT +
     "体感最高最低湿度风速逐时三日预报低温高温历史年龄未知已更新未加载"
-    "星期一二四五六今天明天后天未来小时暂无降雨概率"
+    "星期一二四五六今天明天后天未来小时暂无降雨概率" +
+    "".join(c for c in BLE_REMOTE_TEXT_20 if "一" <= c <= "鿿")
 )
 # Digits are extracted too: wide/negative magnitudes cannot safely use the
 # shared Commissioner108 font, which has no minus glyph or fallback.
-TEXT_30 = "逐时预报三日预报0123456789"
+TEXT_30 = "逐时预报三日预报0123456789" + BLE_REMOTE_TEXT_30
 FALLBACK_TEXT = "".join(chr(cp) for cp in range(0x20, 0x7F)) + "°·，"
 
 

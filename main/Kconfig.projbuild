@@ -962,6 +962,30 @@ config STOPWATCH_LOCAL_APPS
         voice invocation cannot do so. An already-playing XiaoZhi reply may
         finish, without resuming listening or reviving the previous conversation.
 
+config STOPWATCH_BLE_REMOTE
+    bool "Stopwatch: experimental BLE presentation and media remote"
+    depends on STOPWATCH_LOCAL_APPS && BT_NIMBLE_ENABLED && BT_NIMBLE_SECURITY_ENABLE
+    depends on BT_NIMBLE_ROLE_PERIPHERAL && BT_NIMBLE_GATT_SERVER
+    depends on BT_NIMBLE_NVS_PERSIST && BT_NIMBLE_SM_LVL = 2
+    depends on BT_NIMBLE_MAX_CONNECTIONS = 1
+    depends on !BT_NIMBLE_ENABLE_CONN_REATTEMPT
+    depends on !BT_NIMBLE_HANDLE_REPEAT_PAIRING_DELETION && !USE_ESP_BLUFI_WIFI_PROVISIONING
+    default n
+    help
+        Experimental and not ready for real use: bond clearing is best-effort
+        and available only with IDF 6.1's checked private storage layout;
+        Bluetooth lifecycle and pairing boundaries have not been validated.
+        A connection may remain active after leaving the remote page; a terminal
+        stop requires a reboot. Do not use this feature to control real devices
+        until the outstanding safety issues are resolved.
+        NimBLE host automatic connection reattempts after establishment failure
+        (reason 0x3E) must be disabled or this feature is disabled. This setting
+        is not a controller barrier.
+        Use hotspot provisioning: the existing BluFi implementation independently
+        owns the Bluetooth host and controller and cannot run with this feature.
+        Pair only with trusted hosts. Just Works pairing does not protect against
+        a nearby man-in-the-middle during pairing.
+
 config JC4827W543_EXTERNAL_AMP
     bool "JC4827W543: external I2S amplifier instead of the on-board NS4168"
     depends on BOARD_TYPE_GUITION_JC4827W543

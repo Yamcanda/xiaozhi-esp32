@@ -3,10 +3,15 @@
 // Page selection is deliberately independent of the voice assistant's DeviceState.
 class StopwatchAppState {
 public:
-    enum class Page { Home, Voice, Badge, Settings, Weather, Alarm };
-    static constexpr int kAppCount = 5;
+    enum class Page { Home, Voice, Badge, Settings, Weather, Alarm, BleRemote };
     // Home positions are separate from the stable app IDs used by Open().
+#if defined(CONFIG_STOPWATCH_BLE_REMOTE) && CONFIG_STOPWATCH_BLE_REMOTE
+    static constexpr int kAppCount = 6;
+    static constexpr int kHomeOrder[kAppCount] = {0, 4, 1, 3, 5, 2};
+#else
+    static constexpr int kAppCount = 5;
     static constexpr int kHomeOrder[kAppCount] = {0, 4, 1, 3, 2};
+#endif
 
     Page page() const { return page_; }
     int selection() const { return selection_; }
@@ -19,7 +24,7 @@ public:
             return;
         }
         static constexpr Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather,
-                                         Page::Alarm};
+                                         Page::Alarm, Page::BleRemote};
         selection_ = index;
         page_ = pages[index];
     }

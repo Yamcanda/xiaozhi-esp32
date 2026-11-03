@@ -42,7 +42,7 @@ class StopwatchAppStateTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory(prefix="stopwatch-app-state-test-")
         cls.addClassCleanup(cls.tmp.cleanup)
         # Include the actual dependency-free header, not a Python/C++ reimplementation.
-        cls.binary = compile_cpp(cls.tmp.name, "app-state-test", r'''
+        source = r'''
 #include "stopwatch_app_state.h"
 #include <cassert>
 #include <climits>
@@ -56,11 +56,16 @@ int main(int argc, char** argv) {
     StopwatchAppState state;
     StopwatchHomeChord chord;
     if (test == "startup") {
-        assert(StopwatchAppState::kAppCount == 5);
+        assert(StopwatchAppState::kAppCount == (CONFIG_STOPWATCH_BLE_REMOTE ? 6 : 5));
         assert(state.page() == Page::Home && state.selection() == 0);
     } else if (test == "selection_wrap") {
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        const int forward[] = {4, 1, 3, 5, 2, 0, 4, 1, 3, 5, 2, 0};
+        const int backward[] = {2, 5, 3, 1, 4, 0, 2, 5, 3, 1, 4, 0};
+#else
         const int forward[] = {4, 1, 3, 2, 0, 4, 1, 3, 2, 0};
         const int backward[] = {2, 3, 1, 4, 0, 2, 3, 1, 4, 0};
+#endif
         for (int expected : forward) {
             state.Step(1);
             assert(state.selection() == expected && state.page() == Page::Home);
@@ -70,13 +75,17 @@ int main(int argc, char** argv) {
             assert(state.selection() == expected && state.page() == Page::Home);
         }
     } else if (test == "open_selected") {
+#if CONFIG_STOPWATCH_BLE_REMOTE
+        const int order[] = {0, 4, 1, 3, 5, 2};
+#else
         const int order[] = {0, 4, 1, 3, 2};
-        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm};
+#endif
+        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm, Page::BleRemote};
         for (int direction : {-1, 1}) {
             state.Open(0);
             state.ShowHome();
             for (int step = 0; step < StopwatchAppState::kAppCount; ++step) {
-                const int position = (step * (direction < 0 ? 4 : 1)) % 5;
+                const int position = (step * (direction < 0 ? StopwatchAppState::kAppCount - 1 : 1)) % StopwatchAppState::kAppCount;
                 const int index = order[position];
                 assert(state.selection() == index);
                 state.OpenSelected();
@@ -86,8 +95,9 @@ int main(int argc, char** argv) {
             }
         }
     } else if (test == "semantic_ids") {
-        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm};
-        const int next[] = {4, 3, 0, 2, 1}, previous[] = {2, 4, 3, 1, 0};
+        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm, Page::BleRemote};
+        const int next[] = {4, 3, 0, CONFIG_STOPWATCH_BLE_REMOTE ? 5 : 2, 1, 2},
+                  previous[] = {2, 4, CONFIG_STOPWATCH_BLE_REMOTE ? 5 : 3, 1, 0, 3};
         for (int index = 0; index < StopwatchAppState::kAppCount; ++index) {
             state.Open(index);
             assert(state.page() == pages[index] && state.selection() == index);
@@ -100,7 +110,7 @@ int main(int argc, char** argv) {
             assert(state.selection() == previous[index]);
         }
     } else if (test == "invalid_index") {
-        const int invalid[] = {-1, 5, 6, INT_MIN, INT_MAX};
+        const int invalid[] = {-1, StopwatchAppState::kAppCount, 7, INT_MIN, INT_MAX};
         for (int index = -1; index < StopwatchAppState::kAppCount; ++index) {
             if (index >= 0) state.Open(index);
             const Page page = state.page();
@@ -186,10 +196,15 @@ int main(int argc, char** argv) {
         assert(false);
     }
 }
-''')
+'''
+        cls.binaries = {enabled: compile_cpp(cls.tmp.name, f"app-state-test-{enabled}", source,
+                                             f"-DCONFIG_STOPWATCH_BLE_REMOTE={enabled}")
+                        for enabled in (0, 1)}
 
     def run_case(self, name):
-        subprocess.run([self.binary, name], check=True, timeout=10)
+        for enabled, binary in self.binaries.items():
+            with self.subTest(ble_remote=enabled):
+                subprocess.run([binary, name], check=True, timeout=10)
 
     def test_startup_is_home(self):
         self.run_case("startup")
@@ -237,6 +252,7 @@ class StopwatchInputTests(unittest.TestCase):
         # button registration/dispatch and app methods are compiled verbatim.
         source = r'''
 #include "stopwatch_app_state.h"
+#include "device_state.h"
 #include <atomic>
 #include <cassert>
 #include <functional>
@@ -254,6 +270,7 @@ public:
     void Open() { ++opens; menu_depth = 0; }
     void Close() { ++closes; menu_depth = 0; }
     void HandleButton(int button) { buttons.push_back(button); }
+    void ObserveVoiceState(DeviceState) {}
 };
 
 class StopwatchWeather {
@@ -267,51 +284,8 @@ public:
 };
 
 class StopwatchAlarm : public StopwatchWeather {};
+class StopwatchBleRemoteUi : public StopwatchWeather {};
 
-class StopwatchApps {
-public:
-    enum class Work { Initialize, Load, Previous, Next, StartEditor, StopEditor };
-    StopwatchAppState state_;
-    StopwatchSettings settings_;
-    StopwatchWeather weather_;
-    StopwatchAlarm alarm_;
-    std::atomic<bool> editor_requested_{false};
-    bool boot_home_pending_ = true, editing_ = false, home_animating_ = false;
-    int navigation_target_ = -1;
-    uint32_t navigation_generation_ = 1;
-    lv_obj_t overlay, editor_url;
-    lv_obj_t* overlay_ = &overlay;
-    lv_obj_t* editor_url_ = &editor_url;
-    std::vector<Work> work;
-    std::vector<bool> wake_requests;
-    std::function<void(bool)> wake_policy_ = [this](bool enabled) {
-        wake_requests.push_back(enabled);
-    };
-    void SetWakeWordEnabled(bool enabled);
-    bool QueueWork(Work value) { work.push_back(value); return true; }
-    void RenderPage() {}  // No LVGL widget tree or real worker in host tests.
-    // Animation timing is exercised separately against the production helpers.
-    void AnimateHome(int direction) { state_.Step(direction); }
-    bool HandleButton(int button);
-    void ShowHome();
-    void OpenSelected();
-    void Step(int direction);
-    void StartEditor();
-    void StopEditor();
-};
-'''
-        for signature in (
-            "bool StopwatchApps::HandleButton(int button)",
-            "void StopwatchApps::ShowHome()",
-            "void StopwatchApps::SetWakeWordEnabled(bool enabled)",
-            "void StopwatchApps::OpenSelected()",
-            "void StopwatchApps::Step(int direction)",
-            "void StopwatchApps::StartEditor()",
-            "void StopwatchApps::StopEditor()",
-        ):
-            source += function(apps, signature) + "\n"
-        source += r'''
-enum DeviceState { kDeviceStateStarting, kDeviceStateIdle };
 struct Application {
     bool on_main = false;
     DeviceState state = kDeviceStateIdle;
@@ -319,7 +293,7 @@ struct Application {
     std::vector<std::function<void()>> pending;
     static Application& GetInstance() { static Application app; return app; }
     void Schedule(std::function<void()> callback) { pending.push_back(callback); }
-    DeviceState GetDeviceState() { assert(on_main); return state; }
+    DeviceState GetDeviceState() { return state; }
     void ToggleChatState() { assert(on_main); ++chat_toggles; }
     void Flush() {
         assert(!on_main);
@@ -331,6 +305,54 @@ struct Application {
         assert(pending.empty());
     }
 };
+class StopwatchApps {
+public:
+    enum class Work { Initialize, Load, Previous, Next, StartEditor, StopEditor };
+    StopwatchAppState state_;
+    StopwatchSettings settings_;
+    StopwatchWeather weather_;
+    StopwatchAlarm alarm_;
+    StopwatchBleRemoteUi ble_remote_;
+    std::atomic<bool> editor_requested_{false};
+    bool boot_home_pending_ = true, editing_ = false, home_animating_ = false;
+    bool provisioning_conversation_restore_pending_ = false;
+    DeviceState last_voice_state_ = kDeviceStateIdle;
+    int navigation_target_ = -1;
+    uint32_t navigation_generation_ = 1;
+    lv_obj_t overlay, editor_url;
+    lv_obj_t* overlay_ = &overlay;
+    lv_obj_t* editor_url_ = &editor_url;
+    std::vector<Work> work;
+    std::vector<bool> wake_requests;
+    std::function<void(bool)> wake_policy_ = [this](bool enabled) {
+        wake_requests.push_back(enabled);
+    };
+    void SetWakeWordEnabled(bool enabled);
+    bool CanNavigate() const;
+    bool QueueWork(Work value) { work.push_back(value); return true; }
+    void RenderPage() {}  // No LVGL widget tree or real worker in host tests.
+    // Animation timing is exercised separately against the production helpers.
+    void AnimateHome(int direction) { state_.Step(direction); }
+    bool HandleButton(int button);
+    bool ShowHome(bool allow_provisioning = true);
+    void OpenSelected();
+    void Step(int direction);
+    void StartEditor();
+    void StopEditor();
+};
+'''
+        for signature in (
+            "bool StopwatchApps::HandleButton(int button)",
+            "bool StopwatchApps::ShowHome(",
+            "bool StopwatchApps::CanNavigate() const",
+            "void StopwatchApps::SetWakeWordEnabled(bool enabled)",
+            "void StopwatchApps::OpenSelected()",
+            "void StopwatchApps::Step(int direction)",
+            "void StopwatchApps::StartEditor()",
+            "void StopwatchApps::StopEditor()",
+        ):
+            source += function(apps, signature) + "\n"
+        source += r'''
 struct Button {
     std::function<void()> click, hold, double_click, down, up;
     void OnPressDown(std::function<void()> callback) { assert(!down); down = callback; }
@@ -405,7 +427,8 @@ int main(int argc, char** argv) {
     auto& app = Application::GetInstance();
     auto& apps = board.display.apps;
     // Model the first idle transition that makes the local Home page interactive.
-    if (test != "boot_passthrough") {
+    if (test != "boot_passthrough" && test != "boot_error_chord") {
+        apps.boot_home_pending_ = false;  // Model ObserveVoiceState's normal idle transition.
         apps.ShowHome();
         apps.work.clear();
     }
@@ -423,11 +446,29 @@ int main(int argc, char** argv) {
         app.Flush();
         assert(board.wifi_config_calls == 1 && app.chat_toggles == 0);
         assert(apps.boot_home_pending_ && apps.state_.page() == Page::Home);
+        apps.boot_home_pending_ = false;
         apps.ShowHome();
         apps.overlay_ = nullptr;
         for (int button = 0; button < 3; ++button) {
             assert(!apps.HandleButton(button));
         }
+        return 0;
+    }
+    if (test == "boot_error_chord") {
+        // A persistent startup error can remain Idle indefinitely without a
+        // neutral emotion. Only an explicit Home request dismisses it.
+        apps.last_voice_state_ = kDeviceStateIdle;
+        assert(apps.boot_home_pending_ && !apps.CanNavigate());
+        apps.OpenSelected();
+        assert(apps.boot_home_pending_ && apps.work.empty());
+        board.button1_.down(); board.button2_.down(); board.button1_.hold();
+        Dispatch(board.button2_.hold);
+        board.button1_.up(); board.button2_.up();
+        assert(board.display.home_calls == 1 && !apps.boot_home_pending_);
+        assert(apps.state_.page() == Page::Home && apps.CanNavigate());
+        Dispatch(board.button2_.click);  // Offline local apps remain usable.
+        Dispatch(board.button2_.double_click);
+        assert(apps.state_.page() == Page::Alarm && apps.alarm_.active);
         return 0;
     }
     if (test == "voice_fallback") {
@@ -501,7 +542,11 @@ int main(int argc, char** argv) {
         assert(apps.weather_.active && apps.wake_requests.back() == false);
         apps.ShowHome();
         assert(apps.state_.selection() == 3 && !apps.weather_.active);
-        apps.HandleButton(1);  // Settings is last visually, retaining app ID 2.
+        if (CONFIG_STOPWATCH_BLE_REMOTE) {
+            apps.HandleButton(1);  // BLE Remote precedes Settings, retaining app ID 5.
+            assert(apps.state_.selection() == 5 && apps.wake_requests.back() == false);
+        }
+        apps.HandleButton(1);  // Settings retains app ID 2.
         assert(apps.state_.selection() == 2 && apps.wake_requests.back() == false);
         apps.OpenSelected();
         assert(apps.state_.page() == Page::Settings && apps.settings_.opens == 1);
@@ -520,8 +565,12 @@ int main(int argc, char** argv) {
         apps.OpenSelected();
         apps.ShowHome();
     } else if (test == "home_dispatch") {
-        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm};
+        const Page pages[] = {Page::Voice, Page::Badge, Page::Settings, Page::Weather, Page::Alarm, Page::BleRemote};
+        #if CONFIG_STOPWATCH_BLE_REMOTE
+        const int orders[2][6] = {{2, 5, 3, 1, 4, 0}, {4, 1, 3, 5, 2, 0}};
+#else
         const int orders[2][5] = {{2, 3, 1, 4, 0}, {4, 1, 3, 2, 0}};
+#endif
         std::vector<int> buttons;
         for (int direction : {-1, 1}) {
             for (int expected : orders[direction < 0 ? 0 : 1]) {
@@ -545,8 +594,9 @@ int main(int argc, char** argv) {
         }
         assert(board.display.buttons == buttons);
         assert(apps.settings_.opens == 4 && apps.weather_.opens == 4 && apps.alarm_.opens == 4);
+        assert(apps.ble_remote_.opens == (CONFIG_STOPWATCH_BLE_REMOTE ? 4 : 0) && !apps.ble_remote_.active);
     } else if (test == "settings_dispatch") {
-        Dispatch(board.button1_.click);  // Previous from XiaoZhi wraps to Settings, ID 2.
+        Dispatch(board.button1_.click);  // Settings retains ID 2.
         Dispatch(board.button2_.double_click);
         assert(apps.state_.page() == Page::Settings && apps.state_.selection() == 2);
         assert(apps.settings_.opens == 1 && apps.settings_.menu_depth == 0);
@@ -571,8 +621,9 @@ int main(int argc, char** argv) {
         assert(apps.settings_.menu_depth == 0 && !apps.wake_requests.back());
         assert((board.display.buttons == std::vector<int>{0, 2, 0, 1, 2, 2}));
     } else if (test == "weather_dispatch") {
-        Dispatch(board.button1_.click);  // Settings is last in Home order.
-        Dispatch(board.button1_.click);  // Weather precedes Settings but keeps app ID 3.
+        Dispatch(board.button1_.click);  // Wrap from Voice to Settings.
+        if (CONFIG_STOPWATCH_BLE_REMOTE) Dispatch(board.button1_.click);  // Skip BLE Remote.
+        Dispatch(board.button1_.click);  // Weather keeps app ID 3.
         Dispatch(board.button2_.double_click);
         assert(apps.state_.page() == Page::Weather && apps.state_.selection() == 3);
         assert(apps.weather_.opens == 1 && apps.weather_.active);
@@ -599,7 +650,7 @@ int main(int argc, char** argv) {
         Dispatch(board.button2_.double_click);
         assert(apps.state_.page() == Page::Weather && apps.weather_.opens == 2);
         assert(apps.weather_.active && !apps.wake_requests.back());
-        assert((board.display.buttons == std::vector<int>{0, 0, 2, 0, 1, 2, 2}));
+        assert((board.display.buttons == (CONFIG_STOPWATCH_BLE_REMOTE ? std::vector<int>{0, 0, 0, 2, 0, 1, 2, 2} : std::vector<int>{0, 0, 2, 0, 1, 2, 2})));
     } else if (test == "alarm_dispatch") {
         Dispatch(board.button2_.click);  // Alarms follows XiaoZhi, stable ID 4.
         Dispatch(board.button2_.double_click);
@@ -621,6 +672,26 @@ int main(int argc, char** argv) {
         Dispatch(board.button2_.double_click);
         assert(apps.alarm_.opens == 2 && apps.alarm_.active && !apps.wake_requests.back());
         assert((board.display.buttons == std::vector<int>{1, 2, 0, 1, 2, 2}));
+    } else if (test == "ble_dispatch") {
+        Dispatch(board.button1_.click);  // Wrap from Voice to Settings.
+        Dispatch(board.button1_.click);  // BLE Remote immediately precedes Settings.
+        Dispatch(board.button2_.double_click);
+        assert(apps.state_.page() == Page::BleRemote && apps.state_.selection() == 5);
+        assert(apps.ble_remote_.opens == 1 && apps.ble_remote_.active && !apps.wake_requests.back());
+        const auto wake_requests = apps.wake_requests;
+        Dispatch(board.button1_.click);
+        Dispatch(board.button2_.click);
+        Dispatch(board.button2_.double_click);
+        assert((apps.ble_remote_.buttons == std::vector<int>{0, 1, 2}));
+        assert(apps.state_.page() == Page::BleRemote && apps.wake_requests == wake_requests);
+        assert(apps.work.empty() && apps.settings_.buttons.empty() && apps.weather_.buttons.empty());
+        const int closes = apps.ble_remote_.closes;
+        apps.ShowHome();
+        assert(apps.ble_remote_.closes == closes + 1 && !apps.ble_remote_.active);
+        assert(apps.state_.page() == Page::Home && apps.state_.selection() == 5);
+        Dispatch(board.button2_.double_click);
+        assert(apps.ble_remote_.opens == 2 && apps.ble_remote_.active && !apps.wake_requests.back());
+        assert((board.display.buttons == std::vector<int>{0, 0, 2, 0, 1, 2, 2}));
     } else if (test == "badge_dispatch") {
         apps.state_.Open(1);
         Dispatch(board.button1_.click);
@@ -633,7 +704,7 @@ int main(int argc, char** argv) {
         assert(!apps.editing_ && !apps.editor_requested_.load());
         assert(apps.work.back() == Work::StopEditor);
     } else if (test == "single_hold_callbacks") {
-        for (int scenario = 0; scenario < 6; ++scenario) {
+        for (int scenario = 0; scenario < StopwatchAppState::kAppCount + 1; ++scenario) {
             const int index = scenario >= 3 ? scenario - 1 : (scenario == 0 ? 0 : 1);
             for (Button* button : {&board.button1_, &board.button2_}) {
                 apps.state_.Open(index);
@@ -648,6 +719,8 @@ int main(int argc, char** argv) {
                 const int weather_closes = apps.weather_.closes;
                 const auto alarm_buttons = apps.alarm_.buttons;
                 const int alarm_closes = apps.alarm_.closes;
+                const auto ble_buttons = apps.ble_remote_.buttons;
+                const int ble_closes = apps.ble_remote_.closes;
                 button->down();
                 button->hold();
                 button->hold();
@@ -662,11 +735,12 @@ int main(int argc, char** argv) {
                 assert(apps.weather_.closes == weather_closes);
                 assert(apps.alarm_.buttons == alarm_buttons);
                 assert(apps.alarm_.closes == alarm_closes);
+                assert(apps.ble_remote_.buttons == ble_buttons && apps.ble_remote_.closes == ble_closes);
             }
         }
     } else if (test == "chord_dispatch") {
-        // All five apps and Badge's editor return through the same scheduled chord.
-        for (int scenario = 0; scenario < 6; ++scenario) {
+        // All six apps and Badge's editor return through the same scheduled chord.
+        for (int scenario = 0; scenario < StopwatchAppState::kAppCount + 1; ++scenario) {
             const int selection = scenario >= 3 ? scenario - 1 : (scenario == 0 ? 0 : 1);
             apps.state_.Open(selection);
             apps.editing_ = scenario == 2;
@@ -677,6 +751,8 @@ int main(int argc, char** argv) {
             const int weather_closes = apps.weather_.closes;
             if (selection == 4) apps.alarm_.Open();
             const int alarm_closes = apps.alarm_.closes;
+            if (selection == 5) apps.ble_remote_.Open();
+            const int ble_closes = apps.ble_remote_.closes;
             const Page page = apps.state_.page();
             const bool editing = apps.editing_;
             board.button1_.down();
@@ -699,12 +775,92 @@ int main(int argc, char** argv) {
             assert(apps.settings_.closes == settings_closes + 1 && apps.settings_.menu_depth == 0);
             assert(apps.weather_.closes == weather_closes + 1 && !apps.weather_.active);
             assert(apps.alarm_.closes == alarm_closes + 1 && !apps.alarm_.active);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+            assert(apps.ble_remote_.closes == ble_closes + 1 && !apps.ble_remote_.active);
+#else
+            assert(apps.ble_remote_.closes == ble_closes && !apps.ble_remote_.active);
+#endif
             assert(!apps.wake_requests.back());
             board.button1_.up();
             board.button2_.up();
             assert(app.pending.empty() && board.display.home_calls == scenario + 1);
         }
         assert(board.display.buttons.empty());
+    } else if (test == "blocked_chord") {
+        for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+            apps.last_voice_state_ = blocked;
+            apps.state_.ShowVoice();  // System UI owns the foreground.
+            const auto work = apps.work;
+            const auto wake = apps.wake_requests;
+            const auto generation = apps.navigation_generation_;
+            const int closes = apps.ble_remote_.closes;
+            board.button1_.down();
+            board.button2_.down();
+            board.button1_.hold();
+            assert(app.pending.empty());
+            board.button2_.hold();
+            assert(app.pending.size() == 1);
+            app.Flush();
+            board.button1_.up();
+            board.button2_.up();
+            assert(apps.state_.page() == Page::Voice && apps.state_.selection() == 0);
+            assert(apps.work == work && apps.wake_requests == wake);
+            assert(apps.navigation_generation_ == generation && apps.ble_remote_.closes == closes);
+        }
+        assert(board.display.home_calls == 2);
+        apps.last_voice_state_ = kDeviceStateIdle;
+        board.button1_.down(); board.button2_.down(); board.button1_.hold();
+        Dispatch(board.button2_.hold);
+        board.button1_.up(); board.button2_.up();
+        assert(apps.state_.page() == Page::Home && board.display.home_calls == 3);
+    } else if (test == "stale_state_chord") {
+        for (bool pending : {false, true}) {
+            for (DeviceState blocked : {kDeviceStateUpgrading, kDeviceStateFatalError}) {
+                apps.boot_home_pending_ = pending;
+                apps.last_voice_state_ = kDeviceStateIdle;  // Display has not observed transition.
+                apps.state_.ShowVoice();
+                const auto work = apps.work;
+                const auto wake = apps.wake_requests;
+                const auto generation = apps.navigation_generation_;
+                board.button1_.down(); board.button2_.down(); board.button1_.hold();
+                board.button2_.hold();  // Home is queued while still idle.
+                assert(app.pending.size() == 1);
+                app.state = blocked;   // Transition before the scheduled callback executes.
+                app.Flush();
+                board.button1_.up(); board.button2_.up();
+                assert(apps.state_.page() == Page::Voice && apps.boot_home_pending_ == pending);
+                assert(apps.work == work && apps.wake_requests == wake && apps.navigation_generation_ == generation);
+                app.state = kDeviceStateIdle;
+            }
+        }
+        assert(board.display.home_calls == 4);
+    } else if (test == "provisioning_chord") {
+        for (bool pending : {false, true}) {
+            for (DeviceState observed : {kDeviceStateIdle, kDeviceStateWifiConfiguring}) {
+                apps.boot_home_pending_ = pending;
+                apps.last_voice_state_ = observed;
+                apps.state_.ShowVoice();
+                app.state = kDeviceStateWifiConfiguring;
+                board.button1_.down(); board.button2_.down(); board.button1_.hold();
+                Dispatch(board.button2_.hold);
+                board.button1_.up(); board.button2_.up();
+                assert(apps.state_.page() == Page::Home && !apps.boot_home_pending_);
+                assert(apps.last_voice_state_ == kDeviceStateWifiConfiguring);
+                assert(app.state == kDeviceStateWifiConfiguring && !apps.wake_requests.back());
+                apps.state_.Open(0); apps.state_.ShowHome();
+                Dispatch(board.button2_.double_click);
+                assert(apps.state_.page() == Page::Voice && !apps.wake_requests.back());
+                apps.state_.Open(StopwatchAppState::kAppCount - 1); apps.state_.ShowHome();
+                Dispatch(board.button2_.double_click);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+                assert(apps.state_.page() == Page::BleRemote && apps.ble_remote_.active);
+#else
+                assert(apps.state_.page() == Page::Alarm && apps.alarm_.active);
+#endif
+                assert(app.state == kDeviceStateWifiConfiguring && !apps.wake_requests.back());
+            }
+        }
+        app.state = kDeviceStateIdle;
     } else if (test == "chord_latch_callbacks") {
         board.button1_.down();
         board.button2_.down();
@@ -752,22 +908,29 @@ int main(int argc, char** argv) {
     assert(app.chat_toggles == 0 && board.wifi_config_calls == 0);
     assert(board.codec.writes == 0 && board.display.notifications.empty());
     if (test != "home_dispatch" && test != "badge_dispatch" && test != "settings_dispatch" &&
-        test != "weather_dispatch" && test != "alarm_dispatch") {
+        test != "weather_dispatch" && test != "alarm_dispatch" && test != "ble_dispatch" &&
+        test != "provisioning_chord") {
         assert(board.display.buttons.empty());  // No synthetic click on release.
     }
 }
 '''
         cls.binaries = {
-            enabled: compile_cpp(cls.tmp.name, f"input-test-{enabled}", source,
-                                 f"-DCONFIG_STOPWATCH_LOCAL_APPS={enabled}")
-            for enabled in (0, 1)
+            (local, ble): compile_cpp(cls.tmp.name, f"input-test-{local}-{ble}", source,
+                                     f"-DCONFIG_STOPWATCH_LOCAL_APPS={local}",
+                                     f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}")
+            for local in (0, 1) for ble in (0, 1)
         }
 
     def run_case(self, name, enabled=1):
-        subprocess.run([self.binaries[enabled], name], check=True, timeout=10)
+        for ble in ((1,) if name == "ble_dispatch" else (0, 1)):
+            with self.subTest(ble_remote=ble):
+                subprocess.run([self.binaries[enabled, ble], name], check=True, timeout=10)
 
     def test_boot_pending_and_missing_overlay_preserve_startup_wifi_controls(self):
         self.run_case("boot_passthrough")
+
+    def test_persistent_idle_startup_error_allows_explicit_chord_and_offline_apps(self):
+        self.run_case("boot_error_chord")
 
     def test_only_explicit_voice_open_enables_wake_all_local_apps_and_editor_do_not(self):
         self.run_case("wake_policy")
@@ -784,14 +947,26 @@ int main(int argc, char** argv) {
     def test_alarm_buttons_are_consumed_without_chat_volume_wake_or_badge_actions(self):
         self.run_case("alarm_dispatch")
 
+    def test_ble_remote_buttons_open_dispatch_close_and_reopen_without_voice_side_effects(self):
+        self.run_case("ble_dispatch")
+
     def test_badge_buttons_dispatch_worker_requests_and_editor(self):
         self.run_case("badge_dispatch")
 
     def test_single_a_or_b_hold_has_no_home_chat_or_volume_action(self):
         self.run_case("single_hold_callbacks")
 
-    def test_all_five_apps_and_badge_editor_return_home_only_after_both_long_events(self):
+    def test_all_six_apps_and_badge_editor_return_home_only_after_both_long_events(self):
         self.run_case("chord_dispatch")
+
+    def test_system_foreground_rejects_scheduled_physical_home_chord_until_idle(self):
+        self.run_case("blocked_chord")
+
+    def test_queued_home_chord_rechecks_current_state_if_display_state_is_stale(self):
+        self.run_case("stale_state_chord")
+
+    def test_provisioning_chord_enables_offline_local_apps_without_voice(self):
+        self.run_case("provisioning_chord")
 
     def test_chord_callbacks_latch_until_both_release_then_rearm(self):
         self.run_case("chord_latch_callbacks")
@@ -956,6 +1131,11 @@ constexpr int LV_OBJ_FLAG_HIDDEN = 1;
 void lv_obj_add_flag(lv_obj_t* object, int flag) {
     assert(flag == LV_OBJ_FLAG_HIDDEN); object->hidden = true;
 }
+struct Application {
+    DeviceState state = kDeviceStateStarting;
+    static Application& GetInstance() { static Application app; return app; }
+    DeviceState GetDeviceState() { return state; }
+};
 class StopwatchSettings {
 public:
     int closes = 0, menu_depth = 0;
@@ -971,6 +1151,16 @@ public:
     void Close() { ++closes; active = false; }
 };
 class StopwatchAlarm : public StopwatchWeather {};
+namespace StopwatchBleRemote {
+int stops = 0;
+bool connected = false;
+std::vector<int> lifecycle;
+void Stop() { ++stops; connected = false; lifecycle.push_back(2); }
+}
+class StopwatchBleRemoteUi : public StopwatchWeather {
+public:
+    void Close() { StopwatchWeather::Close(); StopwatchBleRemote::lifecycle.push_back(1); }
+};
 class StopwatchApps {
 public:
     enum class Work { StopEditor };
@@ -978,6 +1168,7 @@ public:
     StopwatchSettings settings_;
     StopwatchWeather weather_;
     StopwatchAlarm alarm_;
+    StopwatchBleRemoteUi ble_remote_;
     std::atomic<bool> editor_requested_{false};
     bool editing_ = false;
     int navigation_target_ = -1;
@@ -996,21 +1187,19 @@ public:
         ++renders;
         overlay.hidden = state_.page() == StopwatchAppState::Page::Voice;
     }
-    void ShowHome();
+    bool provisioning_conversation_restore_pending_ = false;
+    bool ShowHome(bool allow_provisioning = true);
+    bool CanNavigate() const;
 '''
         # Use the production declaration/default and initial dedup/pending state.
         for token in ("void ObserveVoiceState(", "DeviceState last_voice_state_", "bool boot_home_pending_"):
             source += next(line.strip() for line in header.splitlines() if line.strip().startswith(token)) + "\n"
         source += "};\n"
-        source += function(apps, "void StopwatchApps::ShowHome()") + "\n"
+        source += function(apps, "bool StopwatchApps::ShowHome(") + "\n"
+        source += function(apps, "bool StopwatchApps::CanNavigate() const") + "\n"
         source += function(apps, "void StopwatchApps::SetWakeWordEnabled(bool enabled)") + "\n"
         source += function(apps, "void StopwatchApps::ObserveVoiceState(") + "\n"
         source += r'''
-struct Application {
-    DeviceState state = kDeviceStateStarting;
-    static Application& GetInstance() { static Application app; return app; }
-    DeviceState GetDeviceState() { return state; }
-};
 struct SpiLcdDisplay {
     int cleared = 0, polls = 0;
     virtual void SetStatus(const char*) {}
@@ -1130,13 +1319,14 @@ int main(int argc, char** argv) {
             kDeviceStateConnecting, kDeviceStateListening, kDeviceStateSpeaking,
             kDeviceStateNotifying, kDeviceStateIdle,
         };
-        for (int scenario = 0; scenario < 9; ++scenario) {
-            const int selection = scenario >= 7 ? 4 : (scenario >= 5 ? 3 : (scenario >= 3 ? 2 : 1));
+        for (int scenario = 0; scenario < (CONFIG_STOPWATCH_BLE_REMOTE ? 11 : 9); ++scenario) {
+            const int selection = scenario >= 9 ? 5 : (scenario >= 7 ? 4 : (scenario >= 5 ? 3 : (scenario >= 3 ? 2 : 1)));
             apps.state_.Open(selection);
             apps.ShowHome();  // Home preserves each local app's selection.
-            if (scenario != 0 && scenario != 3 && scenario != 5 && scenario != 7) apps.state_.Open(selection);
+            if (scenario != 0 && scenario != 3 && scenario != 5 && scenario != 7 && scenario != 9) apps.state_.Open(selection);
             if (scenario == 6) apps.weather_.Open();
             if (scenario == 8) apps.alarm_.Open();
+            if (scenario == 10) apps.ble_remote_.Open();
             apps.settings_.menu_depth = scenario == 4 ? 2 : 0;
             apps.editing_ = scenario == 2;
             apps.editor_requested_.store(apps.editing_);
@@ -1152,6 +1342,8 @@ int main(int argc, char** argv) {
             const bool weather_active = apps.weather_.active;
             const int alarm_closes = apps.alarm_.closes;
             const bool alarm_active = apps.alarm_.active;
+            const int ble_closes = apps.ble_remote_.closes;
+            const bool ble_active = apps.ble_remote_.active;
             for (DeviceState state : states) {
                 app.state = state;
                 display.SetStatus("Background voice event");
@@ -1167,6 +1359,7 @@ int main(int argc, char** argv) {
                 assert(apps.settings_.menu_depth == settings_depth);
                 assert(apps.weather_.closes == weather_closes && apps.weather_.active == weather_active);
                 assert(apps.alarm_.closes == alarm_closes && apps.alarm_.active == alarm_active);
+                assert(apps.ble_remote_.closes == ble_closes && apps.ble_remote_.active == ble_active);
             }
         }
     } else if (test == "system_states") {
@@ -1175,14 +1368,17 @@ int main(int argc, char** argv) {
         const DeviceState states[] = {
             kDeviceStateWifiConfiguring, kDeviceStateUpgrading, kDeviceStateFatalError,
         };
-        for (int scenario = 0; scenario < 9; ++scenario) {
-            const int selection = scenario >= 7 ? 4 : (scenario >= 5 ? 3 : (scenario >= 3 ? 2 : 1));
+        for (int scenario = 0; scenario < (CONFIG_STOPWATCH_BLE_REMOTE ? 11 : 9); ++scenario) {
+            const int selection = scenario >= 9 ? 5 : (scenario >= 7 ? 4 : (scenario >= 5 ? 3 : (scenario >= 3 ? 2 : 1)));
             for (DeviceState state : states) {
+                app.state = kDeviceStateIdle;
+                display.SetStatus("Idle");
                 apps.state_.Open(selection);
                 apps.ShowHome();
-                if (scenario != 0 && scenario != 3 && scenario != 5 && scenario != 7) apps.state_.Open(selection);
+                if (scenario != 0 && scenario != 3 && scenario != 5 && scenario != 7 && scenario != 9) apps.state_.Open(selection);
                 if (scenario == 6) apps.weather_.Open();
                 if (scenario == 8) apps.alarm_.Open();
+                if (scenario == 10) apps.ble_remote_.Open();
                 apps.settings_.menu_depth = scenario == 4 ? 3 : 0;
                 apps.editing_ = scenario == 2;
                 apps.editor_requested_.store(apps.editing_);
@@ -1193,6 +1389,9 @@ int main(int argc, char** argv) {
                 const int settings_closes = apps.settings_.closes;
                 const int weather_closes = apps.weather_.closes;
                 const int alarm_closes = apps.alarm_.closes;
+                const int ble_closes = apps.ble_remote_.closes;
+                const int ble_stops = StopwatchBleRemote::stops;
+                const int expected_stops = CONFIG_STOPWATCH_BLE_REMOTE && state != kDeviceStateWifiConfiguring;
                 display.alarm_overlay.hidden = false;
                 app.state = state;
                 display.SetStatus("System state");
@@ -1205,6 +1404,8 @@ int main(int argc, char** argv) {
                 assert(apps.settings_.closes == settings_closes + 1 && apps.settings_.menu_depth == 0);
                 assert(apps.weather_.closes == weather_closes + 1 && !apps.weather_.active);
                 assert(apps.alarm_.closes == alarm_closes + 1 && !apps.alarm_.active);
+                assert(apps.ble_remote_.closes == ble_closes + CONFIG_STOPWATCH_BLE_REMOTE && !apps.ble_remote_.active);
+                assert(StopwatchBleRemote::stops == ble_stops + expected_stops);
                 assert(display.alarm_overlay.hidden);
                 display.SetEmotion("neutral");
                 display.UpdateStatusBar();
@@ -1212,8 +1413,52 @@ int main(int argc, char** argv) {
                 assert(apps.settings_.closes == settings_closes + 1);
                 assert(apps.weather_.closes == weather_closes + 1 && !apps.weather_.active);
                 assert(apps.alarm_.closes == alarm_closes + 1 && !apps.alarm_.active);
+                assert(apps.ble_remote_.closes == ble_closes + CONFIG_STOPWATCH_BLE_REMOTE && !apps.ble_remote_.active);
+                assert(StopwatchBleRemote::stops == ble_stops + expected_stops);
                 assert(display.alarm_overlay.hidden);
             }
+        }
+    } else if (test == "ble_lifecycle") {
+        // Model a connection surviving UI deactivation; terminal states must
+        // tear it down even after the BLE page has already been closed.
+        if (CONFIG_STOPWATCH_BLE_REMOTE) {
+            app.state = kDeviceStateIdle;
+            display.SetEmotion("neutral");
+            apps.state_.Open(5);
+            apps.ble_remote_.Open();
+            StopwatchBleRemote::connected = true;
+            StopwatchBleRemote::lifecycle.clear();
+            const int stops = StopwatchBleRemote::stops;
+            apps.ShowHome();
+            assert(!apps.ble_remote_.active && StopwatchBleRemote::connected);
+            assert(StopwatchBleRemote::stops == stops);
+            assert((StopwatchBleRemote::lifecycle == std::vector<int>{1}));
+            app.state = kDeviceStateWifiConfiguring;
+            display.SetStatus("Wi-Fi setup");
+            assert(StopwatchBleRemote::connected && StopwatchBleRemote::stops == stops);
+            assert((StopwatchBleRemote::lifecycle == std::vector<int>{1, 1}));
+            app.state = kDeviceStateUpgrading;
+            display.SetStatus("Upgrade");
+            assert(!StopwatchBleRemote::connected && StopwatchBleRemote::stops == stops + 1);
+            assert((StopwatchBleRemote::lifecycle == std::vector<int>{1, 1, 1, 2}));
+            display.SetStatus("Upgrade again");
+            display.UpdateStatusBar();
+            assert(StopwatchBleRemote::stops == stops + 1);
+
+            // Fatal state also stops after a newly opened page is deactivated.
+            app.state = kDeviceStateIdle;
+            display.SetStatus("Idle");
+            apps.state_.Open(5);
+            apps.ble_remote_.Open();
+            StopwatchBleRemote::connected = true;
+            StopwatchBleRemote::lifecycle.clear();
+            app.state = kDeviceStateFatalError;
+            display.SetStatus("Fatal error");
+            assert(!apps.ble_remote_.active && !StopwatchBleRemote::connected);
+            assert(StopwatchBleRemote::stops == stops + 2);
+            assert((StopwatchBleRemote::lifecycle == std::vector<int>{1, 2}));
+            display.SetEmotion("neutral");
+            assert(StopwatchBleRemote::stops == stops + 2);
         }
     } else if (test == "settings_voice_state_forwarding") {
         apps.ShowHome();
@@ -1225,8 +1470,8 @@ int main(int argc, char** argv) {
         };
         std::vector<DeviceState> expected;
         // Forward transitions even with Settings inactive: Home, Voice, Badge,
-        // Badge editor, Settings, Weather and Alarms observe the same deduplicated stream.
-        for (int scenario = 0; scenario < 7; ++scenario) {
+        // Badge editor, Settings, Weather, Alarms and BLE Remote observe the same deduplicated stream.
+        for (int scenario = 0; scenario < (CONFIG_STOPWATCH_BLE_REMOTE ? 8 : 7); ++scenario) {
             for (DeviceState state : states) {
                 apps.state_.Open(scenario >= 4 ? scenario - 2 : (scenario >= 2 ? 1 : 0));
                 if (scenario == 0) apps.state_.ShowHome();
@@ -1260,10 +1505,14 @@ int main(int argc, char** argv) {
     }
 }
 '''
-        cls.binary = compile_cpp(cls.tmp.name, "startup-test", source)
+        cls.binaries = {ble: compile_cpp(cls.tmp.name, "startup-test-" + str(ble), source,
+                                     f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}")
+                        for ble in (0, 1)}
 
     def run_case(self, name):
-        subprocess.run([self.binary, name], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, name], check=True, timeout=10)
 
     def test_normal_idle_sequence_shows_home_after_idle_already_observed(self):
         self.run_case("normal_idle")
@@ -1285,6 +1534,9 @@ int main(int argc, char** argv) {
 
     def test_wifi_upgrade_and_fatal_states_override_local_pages_once_and_close_weather_and_alarm(self):
         self.run_case("system_states")
+
+    def test_ble_navigation_and_wifi_preserve_connection_but_terminal_states_stop_it_once(self):
+        self.run_case("ble_lifecycle")
 
     def test_changed_voice_states_are_forwarded_once_to_settings_on_every_page(self):
         self.run_case("settings_voice_state_forwarding")
@@ -1465,19 +1717,29 @@ int main(int argc, char** argv) {
     assert(screen_gestures == 0);
 }
 '''
-        cls.binary = compile_cpp(cls.tmp.name, "gesture-test", source)
+        cls.binaries = {ble: compile_cpp(cls.tmp.name, "gesture-test-" + str(ble), source,
+                                     f"-DCONFIG_STOPWATCH_BLE_REMOTE={ble}")
+                        for ble in (0, 1)}
 
     def test_empty_home_and_badge_page_swipes_target_page_not_screen(self):
-        subprocess.run([self.binary, "page_background"], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, "page_background"], check=True, timeout=10)
 
     def test_central_tile_and_label_swipes_reach_home_without_opening_tile(self):
-        subprocess.run([self.binary, "central_tile"], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, "central_tile"], check=True, timeout=10)
 
     def test_editor_horizontal_swipes_are_consumed_without_changing_badges(self):
-        subprocess.run([self.binary, "editor_swipe"], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, "editor_swipe"], check=True, timeout=10)
 
     def test_vertical_gestures_and_missing_input_leave_selection_unchanged(self):
-        subprocess.run([self.binary, "ignored_gestures"], check=True, timeout=10)
+        for ble, binary in self.binaries.items():
+            with self.subTest(ble_remote=ble):
+                subprocess.run([binary, "ignored_gestures"], check=True, timeout=10)
 
 
 def assignments(lines):
@@ -1545,6 +1807,18 @@ class StopwatchVariantTests(unittest.TestCase):
                          "main/boards/m5stack/stopwatch/partitions_apps.csv")
         self.assertNotEqual(self.apps_options["CONFIG_PARTITION_TABLE_CUSTOM_FILENAME"],
                             self.defaults["CONFIG_PARTITION_TABLE_CUSTOM_FILENAME"])
+
+    def test_remote_variant_explicitly_disables_nimble_connection_reattempt(self):
+        options = self.builds["m5stack-stopwatch-remote"]["sdkconfig_append"]
+        reattempt = [option for option in options
+                     if option.split("=", 1)[0] == "CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT"]
+        self.assertEqual(reattempt, ["CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT=n"])
+        self.assertEqual(assignments(options)["CONFIG_STOPWATCH_BLE_REMOTE"], "y")
+
+    def test_remote_kconfig_requires_nimble_connection_reattempt_disabled(self):
+        kconfig = (ROOT / "main/Kconfig.projbuild").read_text(encoding="utf-8")
+        remote = kconfig.split("config STOPWATCH_BLE_REMOTE\n", 1)[1].split("\nconfig ", 1)[0]
+        self.assertRegex(remote, r"(?m)^\s*depends on\s+!BT_NIMBLE_ENABLE_CONN_REATTEMPT\s*$")
 
     def test_system_and_ota_layout_and_assets_offset_match_stock(self):
         self.assertEqual(set(self.apps), set(self.stock) | {"badge"})

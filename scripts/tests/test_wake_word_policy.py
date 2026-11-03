@@ -61,7 +61,7 @@ class WakeWordPolicyTests(unittest.TestCase):
             "protocol_open_close_pending_", "text_interaction_id_", "text_interaction_policy_",
             "text_reply_generation_", "text_interaction_muted_", "text_interaction_needs_close_",
             "deferred_mcp_messages_",
-            "deferred_mcp_bytes_", "listening_start_guard_")))
+            "deferred_mcp_bytes_", "listening_start_guard_", "toggle_chat_policy_")))
         source = source.replace("@CLOSE_JOB@", definition(app_header, "struct ConversationCloseJob") + ";")
         source = source.replace("AUDIO_CONVERSATION_FIELDS", fields(audio_header, (
             "conversation_policy_", "reply_channel_generation_")))
@@ -84,6 +84,7 @@ class WakeWordPolicyTests(unittest.TestCase):
             source += definition(audio, signature) + "\n"
         for signature in (
             "bool Application::SetDeviceState(",
+            "void Application::HandleNetworkConnectedEvent(",
             "void Application::Schedule(",
             "void Application::SetWakeWordDetectionEnabled(",
             "void Application::SetWakeWordActivationHandler(",
@@ -102,6 +103,9 @@ class WakeWordPolicyTests(unittest.TestCase):
             "void Application::ResumeProtocolInitialization(",
             "void Application::HandleActivationDoneEvent(",
             "void Application::ResetProtocol(",
+            "void Application::ToggleChatState(",
+            "void Application::HandleToggleChatEvent(",
+            "void Application::ContinueOpenAudioChannel(",
             "void Application::CancelWakeWordInvoke(",
             "void Application::HandleWakeWordDetectedEvent(",
             "void Application::BeginWakeWordInvoke(",
@@ -111,11 +115,22 @@ class WakeWordPolicyTests(unittest.TestCase):
             "void Application::SetListeningMode(",
         ):
             source += definition(app, signature) + "\n"
-        # Preserve Run's detector-before-schedule priority and real batch swap.
+        state_machine = (ROOT / "main/device_state_machine.cc").read_text(encoding="utf-8")
+        source += definition(state_machine, "bool DeviceStateMachine::IsValidTransition(") + "\n"
+        # Exercise the exact state-handler audio requests without stubbing its UI.
+        state_handler = definition(app, "void Application::HandleStateChangedEvent()")
+        wifi_case = state_handler.split("case kDeviceStateWifiConfiguring:", 1)[1].split("break;", 1)[0]
+        idle_case = state_handler.split("case kDeviceStateIdle:", 1)[1].split("break;", 1)[0]
+        source += "void Application::ApplyWifiStateAudio() {\n" + wifi_case + "}\n"
+        idle_request = re.search(r"audio_service_\.EnableWakeWordDetection\([^;]+;", idle_case)
+        if idle_request is None:
+            raise AssertionError("idle wake request not found")
+        source += "void Application::ApplyIdleStateAudio() {\n" + idle_request.group() + "\n}\n"
+        # Preserve Run's network/state/detector-before-schedule order and real batch swap.
         run = definition(app, "void Application::Run()")
         source += "void Application::FlushEvents() {\nconst auto bits = events; events = 0;\n"
         for match in re.finditer(
-                r"if \(bits & (?:MAIN_EVENT_WAKE_WORD_DETECTED|MAIN_EVENT_SCHEDULE)\)", run):
+                r"if \(bits & (?:MAIN_EVENT_NETWORK_CONNECTED|MAIN_EVENT_STATE_CHANGED|MAIN_EVENT_WAKE_WORD_DETECTED|MAIN_EVENT_SCHEDULE)\)", run):
             source += definition(run, match.group()) + "\n"
         source += "}\n"
         afe = (ROOT / "main/audio/engines/afe_audio_engine.cc").read_text(encoding="utf-8")
@@ -152,7 +167,26 @@ class WakeWordPolicyTests(unittest.TestCase):
             "bool LiteAudioEngine::CreateWakeWordLocked(",
         ):
             source += definition(lite, signature).replace("LiteAudioEngine::", "TestLite::") + "\n"
-        source += CHECKS
+        board = (ROOT / "main/boards/m5stack/stopwatch/m5stack_stopwatch.cc").read_text(encoding="utf-8")
+        apps = (ROOT / "main/boards/m5stack/stopwatch/stopwatch_apps.cc").read_text(encoding="utf-8")
+        state_header = (ROOT / "main/boards/m5stack/stopwatch/stopwatch_app_state.h").read_text(encoding="utf-8")
+        source += "\n#define CONFIG_STOPWATCH_BLE_REMOTE 1\n" + state_header.replace("#pragma once", "") + "\n" + STOPWATCH_PLATFORM
+        for signature in ("bool StopwatchApps::ShowHome(", "bool StopwatchApps::CanNavigate() const",
+                          "void StopwatchApps::SetWakeWordEnabled(", "void StopwatchApps::OpenSelected(",
+                          "void StopwatchApps::Step(", "bool StopwatchApps::HandleButton(",
+                          "void StopwatchApps::ObserveVoiceState("):
+            source += definition(apps, signature) + "\n"
+        source += "class M5StackStopwatchBoard { public: Button button1_, button2_; " \
+                  "StopwatchHomeChord home_chord_; RoundLcdDisplay* display_; " \
+                  "Codec codec; Codec* GetAudioCodec() { return &codec; } " \
+                  "Display* GetDisplay() { return display_; } " \
+                  "bool EnterWifiConfigMode() { return true; } "
+        source += definition(board, "void InitializeButtons()") + "\n};\n"
+        setup = definition(board, "void SetupUI()")
+        policy = re.search(r"\[\]\(bool enabled\)\s*\{[^{}]*\}", setup)
+        if policy is None:
+            raise AssertionError("Stopwatch app conversation callback not found")
+        source += CHECKS.replace("@STOPWATCH_POLICY@", policy.group())
         source_path = Path(cls.tmp.name) / "wake_word_policy.cc"
         source_path.write_text(source, encoding="utf-8")
         cls.binaries = []
@@ -177,6 +211,9 @@ class WakeWordPolicyTests(unittest.TestCase):
             with self.subTest(afe=afe, upload=upload):
                 result = subprocess.run([binary, name], capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_stopwatch_provisioning_real_buttons_pages_and_application_policy(self):
+        self.run_case("stopwatch_ui_provisioning")
 
     def test_default_policy_preserves_wake_and_public_invocation(self):
         self.run_case("default")
@@ -265,6 +302,18 @@ class WakeWordPolicyTests(unittest.TestCase):
     def test_real_detector_opts_into_foreground_with_a_fresh_wake_invocation(self):
         self.run_case("foreground")
 
+    def test_stopwatch_local_page_policy_keeps_wake_only_detection_and_foregrounds(self):
+        self.run_case("stopwatch_local_page")
+
+    def test_provisioning_home_does_not_restart_wake_and_idle_restores_policy(self):
+        self.run_case("stopwatch_provisioning")
+
+    def test_conversation_close_does_not_end_activation(self):
+        self.run_case("activation_close")
+
+    def test_coalesced_network_and_state_events_stop_provisioning_audio(self):
+        self.run_case("provisioning_coalesced")
+
     def test_detector_handoff_waits_for_worker_close_and_main_completion(self):
         self.run_case("foreground_close")
 
@@ -343,9 +392,13 @@ public:
 #define ESP_LOGD(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
 #define TAG "WakePolicyTest"
 constexpr uint32_t MAIN_EVENT_SCHEDULE = 1 << 0;
 constexpr uint32_t MAIN_EVENT_WAKE_WORD_DETECTED = 1 << 2;
+constexpr uint32_t MAIN_EVENT_NETWORK_CONNECTED = 1 << 3;
+constexpr uint32_t MAIN_EVENT_STATE_CHANGED = 1 << 4;
+constexpr uint32_t MAIN_EVENT_TOGGLE_CHAT = 1 << 5;
 constexpr uint32_t AS_EVENT_WAKE_WORD_RUNNING = 1 << 1;
 constexpr uint32_t AS_EVENT_AUDIO_PROCESSOR_RUNNING = 1 << 2;
 constexpr int pdPASS = 1, pdTRUE = 1, portMAX_DELAY = -1;
@@ -460,6 +513,8 @@ public:
     AUDIO_CONVERSATION_POLICY
     void SetReplyChannel(uint32_t generation) { reply_channel_generation_.store(generation); }
     // Audio queue fencing and reply draining are exercised by test_conversation_policy.py.
+    void EnableAudioTesting(bool) {}
+    void EnableVoiceProcessing(bool) { ++voice_changes; }
     void ApplyConversationPolicy() { ++voice_changes; }
     bool IsPlaybackIdle() const { return true; }
     void ResetDecoder() { ++decoder_resets; }
@@ -468,7 +523,8 @@ public:
 enum DeviceState {
     kDeviceStateIdle, kDeviceStateConnecting, kDeviceStateListening,
     kDeviceStateSpeaking, kDeviceStateNotifying, kDeviceStateActivating,
-    kDeviceStateWifiConfiguring
+    kDeviceStateWifiConfiguring, kDeviceStateUnknown, kDeviceStateStarting,
+    kDeviceStateAudioTesting, kDeviceStateUpgrading, kDeviceStateFatalError
 };
 enum ListeningMode { kListeningModeAutoStop };
 enum AbortReason { kAbortReasonNone, kAbortReasonWakeWordDetected };
@@ -477,7 +533,9 @@ namespace Lang::Strings { constexpr const char* VERSION = "version "; }
 namespace SystemInfo { void PrintHeapStats() {} }
 enum class PowerSaveLevel { PERFORMANCE, LOW_POWER };
 struct Display {
+    void UpdateStatusBar(bool) {}
     void ShowNotification(const char*) {}
+    void ShowNotification(const std::string&) {}
     void SetChatMessage(const char*, const char*) {}
 };
 struct Ota {
@@ -530,11 +588,12 @@ public:
 class DeviceStateMachine {
 public:
     DeviceState state = kDeviceStateIdle;
-    bool allow_transition = true;
+    bool allow_transition = true, use_real_transitions = false;
+    bool IsValidTransition(DeviceState from, DeviceState to) const;
     std::function<void(DeviceState)> on_transition;
     DeviceState GetState() const { return state; }
     bool TransitionTo(DeviceState next) {
-        if (!allow_transition) return false;
+        if (!allow_transition || (use_real_transitions && !IsValidTransition(state, next))) return false;
         state = next;
         if (on_transition) on_transition(next);
         return true;
@@ -556,7 +615,18 @@ public:
         active_channel_generation_.store(generation); audio_service_.SetReplyChannel(generation);
     }
     void HandleActivationDoneEvent();
+    void HandleNetworkConnectedEvent();
+    // Run's current-state dispatch is modeled here; the Wi-Fi audio body is extracted.
+    void HandleStateChangedEvent() {
+        if (GetDeviceState() == kDeviceStateWifiConfiguring) ApplyWifiStateAudio();
+        else if (GetDeviceState() == kDeviceStateIdle) ApplyIdleStateAudio();
+    }
+    void ActivationTask() {}
+    TaskHandle_t activation_task_handle_ = nullptr;
     void ResetProtocol();
+    void ToggleChatState();
+    void HandleToggleChatEvent();
+    void ContinueOpenAudioChannel(ListeningMode mode, uint32_t conversation);
     std::unique_ptr<Ota> ota_;
     AudioService audio_service_;
     AudioServiceCallbacks callbacks;
@@ -574,6 +644,8 @@ public:
         audio_service_.SetCallbacks(callbacks);
         acknowledge_worker = [this]() { Flush(); };
     }
+    static Application& GetInstance() { assert(instance); return *instance; }
+    static inline Application* instance = nullptr;
     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
     bool SetDeviceState(DeviceState state);
     void Schedule(std::function<void()>&& callback);
@@ -601,6 +673,8 @@ public:
     ListeningMode GetDefaultListeningMode() const { return kListeningModeAutoStop; }
     void StopNotification() { ++notifications_stopped; SetDeviceState(kDeviceStateIdle); }
     void FlushEvents();
+    void ApplyWifiStateAudio();
+    void ApplyIdleStateAudio();
     void Flush() {
         std::deque<std::function<void()>> tasks;
         {
@@ -720,6 +794,67 @@ public:
 '''
 
 
+STOPWATCH_PLATFORM = r'''
+#define CONFIG_STOPWATCH_LOCAL_APPS 1
+struct lv_obj_t {};
+struct LocalApp {
+    bool active = false;
+    void Close() { active = false; }
+    void Open() { active = true; }
+    void HandleButton(int) {}
+    void ObserveVoiceState(DeviceState) {}
+};
+struct StopwatchBleRemote { static void Stop() {} };
+class StopwatchApps {
+public:
+    enum class Work { StopEditor, Previous, Next };
+    StopwatchAppState state_;
+    LocalApp settings_, weather_, alarm_, ble_remote_;
+    std::function<void(bool)> wake_policy_;
+    std::atomic<bool> editor_requested_{false};
+    bool boot_home_pending_ = true, provisioning_conversation_restore_pending_ = false;
+    bool editing_ = false, home_animating_ = false;
+    int navigation_target_ = -1;
+    uint32_t navigation_generation_ = 1;
+    DeviceState last_voice_state_ = kDeviceStateUnknown;
+    lv_obj_t overlay;
+    lv_obj_t* overlay_ = &overlay;
+    bool hidden = true;
+    bool QueueWork(Work) { return true; }
+    void RenderPage() { hidden = state_.page() == StopwatchAppState::Page::Voice; }
+    void AnimateHome(int direction) { state_.Step(direction); }
+    void StartEditor() {}
+    void StopEditor() {}
+    bool ShowHome(bool allow_provisioning = true);
+    bool CanNavigate() const;
+    void SetWakeWordEnabled(bool);
+    void OpenSelected();
+    void Step(int);
+    bool HandleButton(int);
+    void ObserveVoiceState(DeviceState, bool = false);
+};
+struct Button {
+    std::function<void()> click, down, up, hold, double_click;
+    void OnClick(std::function<void()> f) { click = std::move(f); }
+    void OnPressDown(std::function<void()> f) { down = std::move(f); }
+    void OnPressUp(std::function<void()> f) { up = std::move(f); }
+    void OnLongPress(std::function<void()> f) { hold = std::move(f); }
+    void OnDoubleClick(std::function<void()> f) { double_click = std::move(f); }
+};
+struct Codec { int output_volume() { return 50; } void SetOutputVolume(int) {} };
+struct RoundLcdDisplay : Display {
+    StopwatchApps apps;
+    bool HandleAppButton(int button) { return apps.HandleButton(button); }
+    void ShowHome() { apps.ShowHome(); }
+};
+struct WifiManager {
+    static WifiManager& GetInstance() { static WifiManager wifi; return wifi; }
+    bool IsConnected() { return false; }
+};
+namespace Lang::Strings { constexpr const char* VOLUME = "Volume"; }
+'''
+
+
 CHECKS = r'''
 int main(int argc, char** argv) {
     assert(argc == 2);
@@ -728,7 +863,136 @@ int main(int argc, char** argv) {
     auto& audio = app.audio_service_;
     auto& engine = *audio.audio_engine_;
     auto& protocol = *app.protocol_;
-    if (test == "default") {
+    if (test == "stopwatch_ui_provisioning") {
+        for (int scenario = 0; scenario < 4; ++scenario) {
+            Application provisioning;
+            Application::instance = &provisioning;
+            provisioning.state_machine_.use_real_transitions = true;
+            provisioning.state_machine_.state = kDeviceStateIdle;
+            RoundLcdDisplay display;
+            display.apps.wake_policy_ = @STOPWATCH_POLICY@;
+            M5StackStopwatchBoard board;
+            board.display_ = &display;
+            board.InitializeButtons();
+            auto& ui = display.apps;
+            if (scenario == 1) {
+                ui.ObserveVoiceState(kDeviceStateIdle, true);
+                ui.state_.Open(2); ui.state_.ShowHome(); ui.OpenSelected();
+                provisioning.Drain();
+                assert(!provisioning.IsConversationAvailable());
+            }
+            assert(provisioning.SetDeviceState(kDeviceStateWifiConfiguring));
+            ui.ObserveVoiceState(kDeviceStateWifiConfiguring);
+            if (scenario != 1) {
+                board.button1_.down(); board.button2_.down();
+                board.button1_.hold(); board.button2_.hold();
+                provisioning.Drain();
+                board.button1_.up(); board.button2_.up();
+                assert(ui.state_.page() == StopwatchAppState::Page::Home && !ui.hidden);
+                ui.state_.Open(0); ui.state_.ShowHome();
+                board.button2_.double_click(); provisioning.Drain();
+                assert(ui.state_.page() == StopwatchAppState::Page::Voice && ui.hidden);
+            }
+            assert(!provisioning.IsConversationAvailable());
+            assert(provisioning.SetDeviceState(kDeviceStateActivating));
+            ui.ObserveVoiceState(kDeviceStateActivating);
+            provisioning.Drain();
+            assert(provisioning.GetDeviceState() == kDeviceStateActivating);
+            assert(ui.hidden && ui.provisioning_conversation_restore_pending_);
+            board.button1_.down(); board.button2_.down();
+            board.button1_.hold(); board.button2_.hold(); provisioning.Drain();
+            board.button1_.up(); board.button2_.up();
+            assert(ui.hidden && provisioning.GetDeviceState() == kDeviceStateActivating);
+            if (scenario >= 2) {
+                assert(provisioning.SetDeviceState(kDeviceStateUpgrading));
+                if (scenario == 2) ui.ObserveVoiceState(kDeviceStateUpgrading);
+                assert(provisioning.SetDeviceState(kDeviceStateIdle));
+            } else {
+                assert(provisioning.SetDeviceState(kDeviceStateIdle));
+            }
+            ui.ObserveVoiceState(kDeviceStateIdle);
+            provisioning.Drain();
+            assert(provisioning.IsConversationAvailable());
+            assert(ui.state_.page() == StopwatchAppState::Page::Voice && ui.hidden);
+            board.button1_.click(); provisioning.Drain();
+            assert(provisioning.events & MAIN_EVENT_TOGGLE_CHAT);
+            provisioning.HandleToggleChatEvent();
+            assert(provisioning.GetDeviceState() == kDeviceStateConnecting);
+            Application::instance = nullptr;
+        }
+        // The UI may miss Activating while the actual state machine traverses
+        // Wi-Fi -> Activating -> Upgrading. A local app cleared pending intent,
+        // but forcing it to Voice during upgrade must restore that responsibility.
+        {
+            Application upgrade;
+            Application::instance = &upgrade;
+            upgrade.state_machine_.use_real_transitions = true;
+            upgrade.state_machine_.state = kDeviceStateWifiConfiguring;
+            RoundLcdDisplay display;
+            display.apps.wake_policy_ = @STOPWATCH_POLICY@;
+            M5StackStopwatchBoard board;
+            board.display_ = &display;
+            board.InitializeButtons();
+            auto& ui = display.apps;
+            ui.ObserveVoiceState(kDeviceStateWifiConfiguring);
+            board.button1_.down(); board.button2_.down();
+            board.button1_.hold(); board.button2_.hold(); upgrade.Drain();
+            board.button1_.up(); board.button2_.up();
+            ui.state_.Open(5); ui.state_.ShowHome();
+            board.button2_.double_click(); upgrade.Drain();
+            assert(ui.state_.page() == StopwatchAppState::Page::BleRemote);
+            assert(!ui.provisioning_conversation_restore_pending_);
+            assert(upgrade.SetDeviceState(kDeviceStateActivating));
+            assert(upgrade.SetDeviceState(kDeviceStateUpgrading));
+            ui.ObserveVoiceState(kDeviceStateUpgrading);
+            assert(ui.hidden && ui.provisioning_conversation_restore_pending_);
+            assert(!upgrade.IsConversationAvailable());
+            assert(upgrade.SetDeviceState(kDeviceStateIdle));
+            ui.ObserveVoiceState(kDeviceStateIdle); upgrade.Drain();
+            assert(upgrade.IsConversationAvailable());
+            board.button1_.click(); upgrade.Drain();
+            upgrade.HandleToggleChatEvent();
+            assert(upgrade.GetDeviceState() == kDeviceStateConnecting);
+            // A new explicit local choice after upgrade invalidates any old
+            // restoration intent rather than enabling conversation behind it.
+            board.button1_.down(); board.button2_.down();
+            board.button1_.hold(); board.button2_.hold(); upgrade.Drain();
+            board.button1_.up(); board.button2_.up();
+            ui.state_.Open(2); ui.state_.ShowHome();
+            board.button2_.double_click(); upgrade.Drain();
+            assert(ui.state_.page() == StopwatchAppState::Page::Settings);
+            assert(!upgrade.IsConversationAvailable());
+            assert(!ui.provisioning_conversation_restore_pending_);
+            Application::instance = nullptr;
+        }
+        // A local app entered after provisioning owns the disabled policy; an
+        // eventual Idle observation must not undo that explicit user choice.
+        {
+            Application local;
+            Application::instance = &local;
+            local.state_machine_.state = kDeviceStateWifiConfiguring;
+            RoundLcdDisplay display;
+            display.apps.wake_policy_ = @STOPWATCH_POLICY@;
+            M5StackStopwatchBoard board;
+            board.display_ = &display;
+            board.InitializeButtons();
+            auto& ui = display.apps;
+            ui.ObserveVoiceState(kDeviceStateWifiConfiguring);
+            board.button1_.down(); board.button2_.down();
+            board.button1_.hold(); board.button2_.hold(); local.Drain();
+            board.button1_.up(); board.button2_.up();
+            ui.state_.Open(5); ui.state_.ShowHome();
+            board.button2_.double_click(); local.Drain();
+            assert(ui.state_.page() == StopwatchAppState::Page::BleRemote);
+            assert(!ui.provisioning_conversation_restore_pending_);
+            local.state_machine_.state = kDeviceStateIdle;
+            ui.ObserveVoiceState(kDeviceStateIdle); local.Drain();
+            assert(!local.IsConversationAvailable());
+            board.button1_.click(); local.Drain();
+            assert(!(local.events & MAIN_EVENT_TOGGLE_CHAT));
+            Application::instance = nullptr;
+        }
+    } else if (test == "default") {
         assert(app.wake_word_policy_ == 1 && !audio.IsWakeWordRunning());
         app.Enable();
         assert(audio.IsWakeWordRunning() && engine.enabled);
@@ -1173,6 +1437,143 @@ int main(int argc, char** argv) {
         assert(protocol.last_wake_word == "Foreground");
 #endif
         assert(protocol.aborts == 0 && audio.decoder_resets == 0);
+    } else if (test == "stopwatch_local_page") {
+        // Run the board's actual callback with the production Application policy.
+        // All local pages, including BLE Remote, pass false; false disables a
+        // conversation, not the independent wake detector.
+        Application::instance = &app;
+        auto board_policy = @STOPWATCH_POLICY@;
+        int activations = 0;
+        app.SetWakeWordActivationHandler([&]() {
+            ++activations;
+            board_policy(true);
+            return true;
+        });
+        app.Enable();
+        board_policy(false);
+        app.Drain();
+        assert((app.conversation_policy_ & 1U) == 0 && !app.IsConversationAvailable());
+        assert((app.wake_word_policy_ & 1U) != 0 && audio.IsWakeWordRunning() && engine.enabled);
+        app.Detect();
+        app.HandleWakeWordDetectedEvent();
+        assert(activations == 1 && app.pending_wake_policy_ != 0);
+        app.Drain();
+        assert(app.IsConversationAvailable() && app.GetDeviceState() == kDeviceStateListening);
+        assert(protocol.opens == 1 && engine.encodes == 1);
+        Application::instance = nullptr;
+    } else if (test == "stopwatch_provisioning") {
+        // Use the real board callback, policy methods, AudioService methods, and
+        // state-handler audio statements. The fake engine counts every start,
+        // including a transient start hidden by a subsequent stop.
+        for (bool wifi_shutdown_first : {false, true}) {
+            for (bool wake_preference : {false, true}) {
+                Application provisioning;
+                Application::instance = &provisioning;
+                auto board_policy = @STOPWATCH_POLICY@;
+                auto& service = provisioning.audio_service_;
+                auto& detector = *service.audio_engine_;
+                provisioning.SetWakeWordActivationHandler([]() { return true; });
+                provisioning.Enable();
+                if (!wake_preference) {
+                    provisioning.SetWakeWordDetectionEnabled(false);
+                    provisioning.Drain();
+                }
+                provisioning.state_machine_.state = kDeviceStateWifiConfiguring;
+                if (wifi_shutdown_first) provisioning.ApplyWifiStateAudio();
+                const int starts = detector.enables;
+                board_policy(false);
+                provisioning.Drain();
+                assert(provisioning.GetDeviceState() == kDeviceStateWifiConfiguring);
+                assert(detector.enables == starts && !detector.enabled && !service.IsWakeWordRunning());
+                assert(!service.wake_word_detection_requested_);
+                assert(bool(provisioning.wake_word_policy_ & 1U) == wake_preference);
+                provisioning.ApplyWifiStateAudio();
+                assert(detector.enables == starts && !service.IsWakeWordRunning());
+                // Idle's real state request restores local-page wake only if the
+                // independent global preference permits it.
+                provisioning.state_machine_.state = kDeviceStateIdle;
+                provisioning.ApplyIdleStateAudio();
+                assert(service.IsWakeWordRunning() == wake_preference);
+                assert(detector.enabled == wake_preference);
+                if (!wake_preference) {
+                    provisioning.SetWakeWordDetectionEnabled(true);
+                    provisioning.Drain();
+                    assert(service.IsWakeWordRunning() && detector.enabled);
+                }
+                board_policy(true);
+                provisioning.Drain();
+                assert(provisioning.IsConversationAvailable() && service.IsWakeWordRunning());
+                Application::instance = nullptr;
+            }
+        }
+    } else if (test == "provisioning_coalesced") {
+        Application::instance = &app;
+        auto board_policy = @STOPWATCH_POLICY@;
+        app.state_machine_.use_real_transitions = true;
+        app.SetWakeWordActivationHandler([]() { return true; });
+        app.Enable();
+        app.state_machine_.state = kDeviceStateWifiConfiguring;
+        board_policy(false);
+        assert(app.events & MAIN_EVENT_SCHEDULE);
+        app.events |= MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_STATE_CHANGED;
+        const int starts = engine.enables;
+        app.FlushEvents();  // Actual Run order: network, state, policy schedule.
+        assert(app.GetDeviceState() == kDeviceStateActivating);
+        assert(!audio.wake_word_detection_requested_ && !audio.IsWakeWordRunning());
+        assert(!engine.enabled && engine.enables == starts);
+        assert(!app.IsConversationAvailable());
+        app.ota_ = std::make_unique<Ota>();
+        app.HandleActivationDoneEvent();
+        app.ApplyIdleStateAudio();
+        assert(audio.IsWakeWordRunning() && engine.enabled);
+        Application::instance = nullptr;
+    } else if (test == "activation_close") {
+        // Invoke the real board callback and Application's complete close path,
+        // with production state-machine transition legality. Include the fast
+        // no-channel completion and an actual asynchronous retirement.
+        for (bool has_channel : {false, true}) {
+            Application activating;
+            Application::instance = &activating;
+            activating.state_machine_.use_real_transitions = true;
+            activating.state_machine_.state = kDeviceStateWifiConfiguring;
+            auto board_policy = @STOPWATCH_POLICY@;
+            activating.SetWakeWordActivationHandler([]() { return true; });
+            activating.ApplyWifiStateAudio();
+            board_policy(false);
+            activating.Drain();
+            assert(activating.SetDeviceState(kDeviceStateActivating));
+            if (has_channel) {
+                activating.protocol_->generation = 7;
+                activating.protocol_->opened = true;
+            }
+            board_policy(true);
+            activating.Drain();
+            if (has_channel) {
+                assert(activating.protocol_closing_ && workers.size() == 1);
+                RunWorker();
+                activating.Drain();
+            }
+            assert(activating.IsConversationAvailable());
+            assert(activating.GetDeviceState() == kDeviceStateActivating);
+            activating.ota_ = std::make_unique<Ota>();
+            activating.HandleActivationDoneEvent();
+            activating.Drain();
+            assert(activating.GetDeviceState() == kDeviceStateIdle);
+            Application::instance = nullptr;
+        }
+        // Preserve the existing close semantics in ordinary runtime states.
+        for (auto state : {kDeviceStateIdle, kDeviceStateConnecting,
+                           kDeviceStateListening, kDeviceStateSpeaking,
+                           kDeviceStateNotifying, kDeviceStateUpgrading,
+                           kDeviceStateWifiConfiguring}) {
+            Application normal;
+            normal.state_machine_.use_real_transitions = true;
+            normal.state_machine_.state = state;
+            normal.CloseConversationChannel();
+            auto expected = state == kDeviceStateNotifying || state == kDeviceStateWifiConfiguring
+                ? state : kDeviceStateIdle;
+            assert(normal.GetDeviceState() == expected);
+        }
     } else if (test == "foreground_close_same_turn") {
         protocol.opened = true; protocol.generation = 7;
         app.active_channel_generation_.store(7);

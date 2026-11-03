@@ -187,7 +187,8 @@ struct AudioCodec {int volume=40,sets=0;int output_volume(){return volume;}void 
 struct WifiManager {bool connected=true;static WifiManager& GetInstance(){static WifiManager instance;return instance;}bool IsConnected(){return connected;}};
 namespace Lang::Strings {constexpr const char* VOLUME="Volume";}
 struct HomeChord {bool held[2]={false,false};void Press(int index){held[index]=true;}void Release(int index){held[index]=false;}bool LongPress(int){return held[0]&&held[1];}};
-struct IoExpander {int writes=0,last_pin=0,last_value=0;void digitalWrite(int pin,int value){++writes;last_pin=pin;last_value=value;}};
+using m5ioe1_err_t=int;constexpr int M5IOE1_OK=0,M5IOE1_FAIL=-1;
+struct IoExpander {int writes=0,last_pin=0,last_value=0,result=M5IOE1_OK;void digitalWriteWithRes(int pin,int value,m5ioe1_err_t* error){++writes;last_pin=pin;last_value=value;*error=result;}};
 struct esp_timer_create_args_t {void(*callback)(void*);void* arg;int dispatch_method;const char* name;bool skip_unhandled_events;};
 struct Timer {esp_timer_create_args_t args{};uint64_t period=0;};
 using esp_timer_handle_t=Timer*;
@@ -202,8 +203,11 @@ namespace stopwatch_alarm {struct Alarm {uint32_t id=1;int hour=7,minute=5;bool 
 struct StopwatchWeatherService {};
 struct StopwatchAlarmService {int initializes=0;bool Initialize(){++initializes;return true;}};
 struct StopwatchAlarmPlayer {
-    AudioService* audio;std::function<void(bool)> motor;
-    StopwatchAlarmPlayer(AudioService& audio,std::function<void(bool)> motor):audio(&audio),motor(std::move(motor)){}
+    AudioService* audio;std::function<bool(bool)> motor;int starts=0,haptics=0,cancellations=0;
+    StopwatchAlarmPlayer(AudioService& audio,std::function<bool(bool)> motor):audio(&audio),motor(std::move(motor)){}
+    bool Start(){++starts;return true;}
+    void RequestHaptic(){++haptics;}
+    void CancelHaptic(){++cancellations;}
 };
 struct StopwatchAlarmRuntime {
     struct Hooks {
@@ -235,7 +239,9 @@ struct StopwatchAlarmRuntime {
 struct StopwatchApps {
     enum class NavigationResult {Accepted,AlreadyOpen,Busy,Unavailable};
     StopwatchAlarmService* service;StopwatchWeatherService* weather;
-    std::function<void(bool)> conversation;
+    std::function<void(bool)> conversation;std::function<void()> haptic,haptic_cancel;
+    void SetHapticCallback(std::function<void()> callback){haptic=std::move(callback);}
+    void SetHapticCancelCallback(std::function<void()> callback){haptic_cancel=std::move(callback);}
     bool ready=true,voice=false,handles=false;int buttons=0,homes=0,wakes=0,observations=0,navigations=0;uint32_t generation=0;
     template<class Display> StopwatchApps(Display*,std::function<void(bool)> conversation,std::function<bool()>,StopwatchWeatherService* weather,StopwatchAlarmService* service):service(service),weather(weather),conversation(std::move(conversation)){}
     void Setup(lv_obj_t*){}
@@ -259,6 +265,7 @@ struct RoundLcdDisplay {
     void ShowNotification(const std::string&){++notifications;}
 #if CONFIG_STOPWATCH_LOCAL_APPS
     std::unique_ptr<StopwatchApps> apps_;
+    std::function<void()> haptic_,haptic_cancel_;
     StopwatchWeatherService* weather_service_=nullptr;
     // ALARM_DISPLAY_MEMBERS
     std::function<bool()> configure_wifi_;
@@ -275,6 +282,7 @@ BOARD_CLASS = r'''
 struct M5StackStopwatchBoard {
     void* i2c_bus_;Button button1_,button2_;RoundLcdDisplay* display_;void* backlight_;
     RoundLcdDisplay display;AudioCodec codec;IoExpander ioe_;HomeChord home_chord_;int wifi_configs=0;
+    bool motor_configured_=true;
 #if CONFIG_STOPWATCH_LOCAL_APPS
     StopwatchWeatherService weather_service_;
     // ALARM_BOARD_MEMBERS
@@ -300,11 +308,26 @@ void Injection(){
     assert(board.display.alarm_service_==&board.alarm_service_&&board.display.apps_->service==&board.alarm_service_);
     assert(board.alarm_runtime_->service==&board.alarm_service_&&board.display.alarm_runtime_==board.alarm_runtime_.get());
     assert(board.alarm_runtime_->player==board.alarm_player_.get()&&board.alarm_player_->audio==&app.audio);
+#if CONFIG_STOPWATCH_BLE_REMOTE
+    assert(board.alarm_player_->starts==1&&board.display.apps_->haptic&&board.display.apps_->haptic_cancel);
+    board.display.apps_->haptic();assert(board.alarm_player_->haptics==1);
+    board.display.apps_->haptic_cancel();assert(board.alarm_player_->cancellations==1);
+    board.display.SetHapticCancelCallback([&](){board.alarm_player_->CancelHaptic();});
+    board.display.apps_->haptic_cancel();assert(board.alarm_player_->cancellations==2);
+#endif
     assert(board.display.apps_->weather==&board.weather_service_&&board.display.weather_service_==&board.weather_service_);
     assert(timer.args.arg==&board&&timer.args.dispatch_method==ESP_TIMER_TASK&&timer.args.skip_unhandled_events&&timer.period==100000);
     assert(std::string(timer.args.name)=="sw_alarm_tick"&&app.wake_handler);
-    board.alarm_player_->motor(true);assert(board.ioe_.last_pin==IOE_PIN_MOTOR&&board.ioe_.last_value==HIGH);
-    board.alarm_player_->motor(false);assert(board.ioe_.last_value==LOW);
+    assert(board.alarm_player_->motor(true));assert(board.ioe_.last_pin==IOE_PIN_MOTOR&&board.ioe_.last_value==HIGH);
+    assert(board.alarm_player_->motor(false));assert(board.ioe_.last_value==LOW);
+    board.ioe_.result=M5IOE1_FAIL;
+    assert(!board.alarm_player_->motor(true)&&board.ioe_.last_value==HIGH);
+    assert(!board.alarm_player_->motor(false)&&board.ioe_.last_value==LOW);
+    board.ioe_.result=M5IOE1_OK;board.motor_configured_=false;
+    const int before=board.ioe_.writes;
+    assert(!board.alarm_player_->motor(true)&&board.ioe_.writes==before);
+    assert(!board.alarm_player_->motor(false)&&board.ioe_.writes==before+1&&board.ioe_.last_value==LOW);
+    assert(!board.alarm_player_->motor(true)&&board.ioe_.writes==before+1);
     assert(board.display.low_battery_popup_->parent==&top_layer&&board.display.alarm_overlay_->parent==&screen);
 }
 void CoalescedTimer(){
@@ -356,16 +379,16 @@ void NavigationCancel(){
     {Main main;assert(board.display.ScheduleAppNavigation(4));}
     assert(app.main_tasks_.size()==1&&runtime.cancels==0);app.FlushTurn();assert(runtime.cancels==0&&app.main_tasks_.size()==1);
     trace.clear();runtime.active=true;app.FlushTurn();assert(runtime.cancels==1&&board.display.apps_->navigations==1&&display_depth==0);
-    assert(std::find(trace.begin(),trace.end(),"cancel")<std::find(trace.begin(),trace.end(),"navigate"));
+    assert(std::find(trace.begin(),trace.end(),"navigate")<std::find(trace.begin(),trace.end(),"cancel"));
     // A user Home between the queued hops invalidates navigation before Cancel.
     {Main main;assert(board.display.ScheduleAppNavigation(2));}app.FlushTurn();{Main main;board.display.ShowHome();}
     const int cancellations=runtime.cancels;app.FlushTurn();assert(runtime.cancels==cancellations&&board.display.apps_->navigations==1);
-    // Cancellation deliberately releases the display mutex. If another UI
-    // action changes generation during that gap, the second check must reject.
+    // A touch invalidation immediately before the second hop is observed while
+    // the same display lock guards both generation and NavigateToApp.
     {Main main;assert(board.display.ScheduleAppNavigation(2));}app.FlushTurn();
-    runtime.during_cancel=[&](){++board.display.apps_->generation;};app.FlushTurn();runtime.during_cancel={};
-    assert(board.display.apps_->navigations==1&&runtime.cancels==cancellations+1);
-    // Missing/failed display access at the first check must not cancel an alarm.
+    {DisplayLockGuard lock(&board.display);++board.display.apps_->generation;}
+    app.FlushTurn();assert(board.display.apps_->navigations==1&&runtime.cancels==cancellations);
+    // Missing/failed display access at the second hop must not cancel an alarm.
     for(bool missing:{false,true}){
         {Main main;assert(board.display.ScheduleAppNavigation(3));}app.FlushTurn();
         const auto before=runtime.cancels;auto apps=missing?std::move(board.display.apps_):nullptr;
@@ -373,10 +396,10 @@ void NavigationCancel(){
         if(missing)board.display.apps_=std::move(apps);
         assert(runtime.cancels==before&&board.display.apps_->navigations==1);
     }
-    // The final reacquire may also fail after a successful unlocked Cancel.
+    // A later UI action during the unlocked cancel cannot undo an acceptance.
     {Main main;assert(board.display.ScheduleAppNavigation(2));}app.FlushTurn();
-    runtime.during_cancel=[](){lock_allowed=false;};app.FlushTurn();lock_allowed=true;runtime.during_cancel={};
-    assert(board.display.apps_->navigations==1);
+    runtime.during_cancel=[&](){++board.display.apps_->generation;};app.FlushTurn();runtime.during_cancel={};
+    assert(board.display.apps_->navigations==2&&runtime.cancels==cancellations+1);
 }
 void AudioQuiet(){
     M5StackStopwatchBoard board;Setup(board);auto& app=Application::GetInstance();auto& hooks=board.alarm_runtime_->hooks;
@@ -509,7 +532,8 @@ def extracted_source():
                       "lv_obj_t* alarm_overlay_", "lv_obj_t* alarm_time_", "lv_obj_t* alarm_count_",
                       "lv_obj_t* alarm_status_", "std::atomic<bool> alarm_acknowledged_")))
     signatures = (
-        "void SetWeatherService(", "void SetAlarmService(", "void SetAlarmRuntime(",
+        "void SetWeatherService(", "void SetAlarmService(", "void SetAlarmRuntime(", "void SetHapticCallback(",
+        "void SetHapticCancelCallback(",
         "bool CanPresentAlarm()", "bool IsVoiceForeground()", "bool ActivateVoiceForAlarm()",
         "void RestoreConversationForAlarm()", "void PresentAlarm(", "void HideAlarm()", "bool TakeAlarmAcknowledgement()",
         "void SetWifiConfigCallback(", "bool HandleAppButton(", "void ShowHome()",
@@ -522,7 +546,7 @@ def extracted_source():
     display_source = display_source.replace("// SYSTEM_POPUP", method(
         setup, "if (low_battery_popup_ != nullptr)"))
     start = setup.index("apps_ = std::make_unique<StopwatchApps>")
-    end = setup.index("#endif", start)
+    end = setup.index("#endif", setup.index("SetWakeWordActivationHandler(", start))
     display_source = display_source.replace("// LOCAL_UI", setup[start:end])
     board_source = BOARD_CLASS.replace("// ALARM_BOARD_MEMBERS", "\n".join(
         next(line.strip() for line in board.splitlines() if line.strip().startswith(token))
@@ -550,26 +574,28 @@ class StopwatchAlarmWiringTests(unittest.TestCase):
         source = build / "wiring.cc"
         source.write_text(extracted_source(), encoding="utf-8")
         cls.binaries = {}
-        for enabled in (0, 1):
-            binary = build / f"wiring-{enabled}.exe"
+        for enabled, remote in ((0, 0), (1, 0), (1, 1)):
+            binary = build / f"wiring-{enabled}-{remote}.exe"
             result = subprocess.run(
                 [COMPILER, "-std=c++23", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
                  "-Werror", "-Wno-misleading-indentation", f"-DCONFIG_STOPWATCH_LOCAL_APPS={enabled}",
+                 f"-DCONFIG_STOPWATCH_BLE_REMOTE={remote}",
                  f"-I{ROOT / 'main'}", str(source), "-o", str(binary)],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", env=ENV,
                 timeout=90)
             if result.returncode:
                 raise AssertionError(result.stdout + result.stderr)
-            cls.binaries[enabled] = binary
+            cls.binaries[(enabled, remote)] = binary
 
-    def run_case(self, name, enabled=1):
-        result = subprocess.run([str(self.binaries[enabled]), name], capture_output=True,
+    def run_case(self, name, enabled=1, remote=0):
+        result = subprocess.run([str(self.binaries[(enabled, remote)]), name], capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", env=ENV, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("production board alarm wiring passed", result.stdout)
 
     def test_board_and_display_receive_one_shared_service_runtime_and_player(self):
         self.run_case("injection")
+        self.run_case("injection", remote=1)
 
     def test_timer_bursts_coalesce_until_scheduled_main_tick_finishes(self):
         self.run_case("coalesced")

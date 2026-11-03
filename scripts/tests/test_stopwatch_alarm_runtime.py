@@ -69,7 +69,7 @@ std::vector<Alarm> StopwatchAlarmService::Poll(time_t now) {
     return std::exchange(state.due, {});
 }
 class AudioService {};
-StopwatchAlarmPlayer::StopwatchAlarmPlayer(AudioService& audio, std::function<void(bool)> motor)
+StopwatchAlarmPlayer::StopwatchAlarmPlayer(AudioService& audio, std::function<bool(bool)> motor)
     : audio_(audio), motor_(std::move(motor)) {
     fake::players.emplace(this, fake::Player{});
 }
@@ -118,6 +118,7 @@ struct Fixture {
     std::vector<Alarm> shown;
     std::vector<Completion> callbacks;
     std::function<void()> on_suspend;
+    std::function<void()> on_hide;
     std::function<void()> on_activate;
     std::function<void()> on_restore;
     std::unique_ptr<StopwatchAlarmRuntime> runtime;
@@ -127,7 +128,7 @@ struct Fixture {
         hooks.present = [this](const std::vector<Alarm>& alarms, const char* text) {
             visible = true; shown = alarms; status = text; ++presents;
         };
-        hooks.hide = [this] { visible = false; ++hides; };
+        hooks.hide = [this] { if (on_hide) on_hide(); visible = false; ++hides; };
         hooks.suspend_voice = [this] { ++suspends; if (on_suspend) on_suspend(); };
         hooks.restore_voice = [this] { ++restores; if (on_restore) on_restore(); };
         hooks.activate_voice = [this] {

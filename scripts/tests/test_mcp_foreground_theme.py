@@ -844,7 +844,8 @@ inline void ulTaskNotifyTake(int, int) { on_worker = false; acknowledge_worker()
 inline void vTaskDelete(void*) { assert(on_worker); }
 inline int64_t esp_timer_get_time() { return 0; }
 enum DeviceState { kDeviceStateIdle, kDeviceStateSpeaking, kDeviceStateListening,
-                   kDeviceStateConnecting, kDeviceStateNotifying };
+                   kDeviceStateConnecting, kDeviceStateNotifying,
+                   kDeviceStateWifiConfiguring, kDeviceStateActivating };
 namespace Lang::Strings { constexpr const char* SERVER_ERROR = "error"; }
 struct Udp {};
 struct Mqtt {
